@@ -6,8 +6,8 @@ hien co (configparser ghi lai se lam mat het comment).
 Lay tu GoogleAITranscribe (ban goc C:\\LecturerCleaner\\gui\\config_io.py, da sua hai cho):
   - ghi chu cuoi dong chi bat dau khi '#' / ';' dung SAU khoang trang, giong
     het cach configparser doc (inline_comment_prefixes). Ban goc cat o '#' dau
-    tien, nen "tu_vung = C#, F#" bi doc thanh "C" va ghi lai thanh rac;
-  - bo dau xuong dong truoc khi so khop: voi dong gia tri rong ("ngon_ngu ="),
+    tien, nen "vocabulary = C#, F#" bi doc thanh "C" va ghi lai thanh rac;
+  - bo dau xuong dong truoc khi so khop: voi dong gia tri rong ("languages ="),
     nhom "\\s*=\\s*" nuot luon dau xuong dong va ghi lai thanh hai dong vo.
 """
 
@@ -18,120 +18,120 @@ import re
 
 _SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
 _KEY_RE = re.compile(r"^(\s*)([^#;=\s][^=]*?)(\s*=\s*)(.*?)\s*$")
-_GHI_CHU_CUOI_DONG = re.compile(r"\s[#;]")
+_INLINE_COMMENT = re.compile(r"\s[#;]")
 
 
-def doc_dong(duong_dan: str) -> list[str]:
-    with open(duong_dan, "r", encoding="utf-8") as f:
+def read_lines(path: str) -> list[str]:
+    with open(path, "r", encoding="utf-8") as f:
         return f.readlines()
 
 
-def ghi_dong(duong_dan: str, dong: list[str]):
-    tmp = duong_dan + ".tmp"
+def write_lines(path: str, lines: list[str]):
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        f.writelines(dong)
-    os.replace(tmp, duong_dan)
+        f.writelines(lines)
+    os.replace(tmp, path)
 
 
-def _khop_key(line: str):
+def _match_key(line: str):
     return _KEY_RE.match(line.rstrip("\r\n"))
 
 
-def _tach_ghi_chu(phan_sau: str) -> tuple[str, str]:
+def _split_comment(after_eq: str) -> tuple[str, str]:
     """'abc  # ghi chu' -> ('abc', '# ghi chu')."""
-    m = _GHI_CHU_CUOI_DONG.search(phan_sau)
+    m = _INLINE_COMMENT.search(after_eq)
     if not m:
-        return phan_sau, ""
-    return phan_sau[:m.start()].rstrip(), phan_sau[m.start() + 1:]
+        return after_eq, ""
+    return after_eq[:m.start()].rstrip(), after_eq[m.start() + 1:]
 
 
-def _vi_tri_section(dong: list[str], section: str) -> tuple[int, int]:
+def _section_bounds(lines: list[str], section: str) -> tuple[int, int]:
     """Tra ve (dong_bat_dau_noi_dung, dong_ket_thuc) cua mot section, khong ke dong [SECTION]."""
-    bat_dau = None
-    for i, line in enumerate(dong):
+    start = None
+    for i, line in enumerate(lines):
         m = _SECTION_RE.match(line)
         if m:
-            if bat_dau is not None:
-                return bat_dau, i
+            if start is not None:
+                return start, i
             if m.group(1).strip() == section:
-                bat_dau = i + 1
-    if bat_dau is None:
+                start = i + 1
+    if start is None:
         raise KeyError(f"Khong thay section [{section}] trong config.txt")
-    return bat_dau, len(dong)
+    return start, len(lines)
 
 
-def _dong_moi(m: re.Match, gia_tri) -> str:
-    _, ghi_chu = _tach_ghi_chu(m.group(4))
-    # "ngon_ngu =" (gia tri rong) khong co khoang trang sau dau "=".
-    moi = f"{m.group(1)}{m.group(2)}{m.group(3).rstrip()} {gia_tri}".rstrip()
-    if ghi_chu:
-        moi += f"  {ghi_chu}"
-    return moi + "\n"
+def _new_line(m: re.Match, value) -> str:
+    _, note = _split_comment(m.group(4))
+    # "languages =" (gia tri rong) khong co khoang trang sau dau "=".
+    new = f"{m.group(1)}{m.group(2)}{m.group(3).rstrip()} {value}".rstrip()
+    if note:
+        new += f"  {note}"
+    return new + "\n"
 
 
-def lay_gia_tri(section: str, key: str, duong_dan: str) -> str | None:
-    dong = doc_dong(duong_dan)
-    dau, cuoi = _vi_tri_section(dong, section)
-    for line in dong[dau:cuoi]:
-        m = _khop_key(line)
+def get_value(section: str, key: str, path: str) -> str | None:
+    lines = read_lines(path)
+    head, tail = _section_bounds(lines, section)
+    for line in lines[head:tail]:
+        m = _match_key(line)
         if m and m.group(2).strip() == key:
-            return _tach_ghi_chu(m.group(4))[0]
+            return _split_comment(m.group(4))[0]
     return None
 
 
-def dat_gia_tri(section: str, key: str, gia_tri, duong_dan: str):
+def set_value(section: str, key: str, value, path: str):
     """Sua gia tri mot key trong section, giu nguyen comment cuoi dong (neu co)."""
-    dat_nhieu_gia_tri({(section, key): gia_tri}, duong_dan)
+    set_values({(section, key): value}, path)
 
 
-def dat_nhieu_gia_tri(cap_gia_tri: dict[tuple[str, str], object], duong_dan: str):
+def set_values(values_by_key: dict[tuple[str, str], object], path: str):
     """
-    cap_gia_tri: {(section, key): gia_tri}. Ghi mot lan cho tat ca thay doi.
+    values_by_key: {(section, key): value}. Ghi mot lan cho tat ca thay doi.
     Key chua co trong section (config.txt cu) thi them vao cuoi section; section
     chua co thi them vao cuoi file.
     """
-    dong = doc_dong(duong_dan)
-    con_lai = dict(cap_gia_tri)
+    lines = read_lines(path)
+    remaining_models = dict(values_by_key)
 
-    section_hien_tai = None
-    for i, line in enumerate(dong):
+    current_section = None
+    for i, line in enumerate(lines):
         m = _SECTION_RE.match(line)
         if m:
-            section_hien_tai = m.group(1).strip()
+            current_section = m.group(1).strip()
             continue
-        m = _khop_key(line)
+        m = _match_key(line)
         if not m:
             continue
-        cap = (section_hien_tai, m.group(2).strip())
-        if cap in con_lai:
-            dong[i] = _dong_moi(m, con_lai.pop(cap))
+        pair = (current_section, m.group(2).strip())
+        if pair in remaining_models:
+            lines[i] = _new_line(m, remaining_models.pop(pair))
 
-    for (section, key), gia_tri in con_lai.items():
+    for (section, key), value in remaining_models.items():
         try:
-            dau, cuoi = _vi_tri_section(dong, section)
+            head, tail = _section_bounds(lines, section)
         except KeyError:
-            if dong and not dong[-1].endswith("\n"):
-                dong[-1] += "\n"
-            dong += ["\n", f"[{section}]\n"]
-            dau = cuoi = len(dong)
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
+            lines += ["\n", f"[{section}]\n"]
+            head = tail = len(lines)
         # Chen truoc cac dong trong o cuoi section, giu khoang cach giua cac section.
-        vi_tri = cuoi
-        while vi_tri > dau and not dong[vi_tri - 1].strip():
-            vi_tri -= 1
-        dong.insert(vi_tri, f"{key} = {gia_tri}\n")
+        positions = tail
+        while positions > head and not lines[positions - 1].strip():
+            positions -= 1
+        lines.insert(positions, f"{key} = {value}\n")
 
-    ghi_dong(duong_dan, dong)
+    write_lines(path, lines)
 
 
-def xoa_key(section: str, cac_key, duong_dan: str):
+def delete_keys(section: str, keys, path: str):
     """Bo cac dong key trong section (vd bo khai bao han muc cua mot model). Key khong co thi bo qua."""
-    cac_key = set(cac_key)
-    if not cac_key:
+    keys = set(keys)
+    if not keys:
         return
-    dong = doc_dong(duong_dan)
+    lines = read_lines(path)
     try:
-        dau, cuoi = _vi_tri_section(dong, section)
+        head, tail = _section_bounds(lines, section)
     except KeyError:
         return
-    giu = [line for line in dong[dau:cuoi] if not ((m := _khop_key(line)) and m.group(2).strip() in cac_key)]
-    ghi_dong(duong_dan, dong[:dau] + giu + dong[cuoi:])
+    kept = [line for line in lines[head:tail] if not ((m := _match_key(line)) and m.group(2).strip() in keys)]
+    write_lines(path, lines[:head] + kept + lines[tail:])

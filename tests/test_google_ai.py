@@ -10,17 +10,17 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import cau_hinh  # noqa: E402
+import config  # noqa: E402
 import google_ai as ga  # noqa: E402
 
 
-def tao_cau_hinh(**them):
+def make_config(**overrides):
     # Tat dieu tiet o cac test khong noi ve no, khoi phai cho that.
-    ch = cau_hinh.CauHinh(model="gemini-3.5-transcribe", gioi_han_token_moi_phut=0,
-                          han_muc_model={})
-    for k, v in them.items():
-        setattr(ch, k, v)
-    return ch
+    cfg = config.Config(model="gemini-3.5-transcribe", token_rate_limit=0,
+                        model_quotas={})
+    for k, v in overrides.items():
+        setattr(cfg, k, v)
+    return cfg
 
 
 def headers(**kv):
@@ -30,14 +30,14 @@ def headers(**kv):
     return h
 
 
-class PhanHoi:
-    def __init__(self, than=b"{}", status=200, hdr=None):
+class FakeResponse:
+    def __init__(self, body=b"{}", status=200, hdr=None):
         self.status = status
         self.headers = hdr or headers()
-        self._than = than if isinstance(than, bytes) else json.dumps(than).encode()
+        self._body = body if isinstance(body, bytes) else json.dumps(body).encode()
 
     def read(self):
-        return self._than
+        return self._body
 
     def __enter__(self):
         return self
@@ -46,198 +46,204 @@ class PhanHoi:
         return False
 
 
-def loi_http(ma, than, hdr=None):
-    b = json.dumps(than).encode() if not isinstance(than, bytes) else than
-    return urllib.error.HTTPError("https://x", ma, "loi", hdr or headers(), io.BytesIO(b))
+def http_error(code, body, hdr=None):
+    b = json.dumps(body).encode() if not isinstance(body, bytes) else body
+    return urllib.error.HTTPError("https://x", code, "loi", hdr or headers(), io.BytesIO(b))
 
 
-class MayChuGia:
+class FakeServer:
     """Gia lap Gemini API: ghi lai moi yeu cau, tra loi theo kich ban."""
 
-    def __init__(self, ket_qua_interaction):
-        self.yeu_cau = []
-        self.ket_qua_interaction = list(ket_qua_interaction)
+    def __init__(self, interaction_result):
+        self.request = []
+        self.interaction_result = list(interaction_result)
 
     def __call__(self, req, timeout=None):
-        self.yeu_cau.append(req)
+        self.request.append(req)
         url, method = req.full_url, req.get_method()
         if url.endswith("/upload/v1beta/files"):
-            return PhanHoi({}, hdr=headers(X_Goog_Upload_URL="https://upload.example/abc"))
+            return FakeResponse({}, hdr=headers(X_Goog_Upload_URL="https://upload.example/abc"))
         if url == "https://upload.example/abc":
-            return PhanHoi({"file": {"name": "files/f1", "uri": "https://g/files/f1",
-                                     "mimeType": "audio/flac", "state": "ACTIVE"}})
+            return FakeResponse({"file": {"name": "files/f1", "uri": "https://g/files/f1",
+                                          "mimeType": "audio/flac", "state": "ACTIVE"}})
         if url.endswith("/interactions"):
-            kq = self.ket_qua_interaction.pop(0)
-            if isinstance(kq, Exception):
-                raise kq
-            return PhanHoi(kq)
+            result = self.interaction_result.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return FakeResponse(result)
         if method == "DELETE":
-            return PhanHoi({})
+            return FakeResponse({})
         raise AssertionError(f"Yeu cau khong mong doi: {method} {url}")
 
-    def cac_url(self):
-        return [(r.get_method(), r.full_url) for r in self.yeu_cau]
+    def urls(self):
+        return [(r.get_method(), r.full_url) for r in self.request]
 
 
-KQ_XONG = {"id": "int_1", "status": "completed", "steps": [
+RESULT_DONE = {"id": "int_1", "status": "completed", "steps": [
     {"type": "user_input", "content": [{"type": "text", "text": "KHONG LAY"}]},
     {"type": "model_output", "content": [{"type": "text", "text": "Xin chào "},
                                          {"type": "text", "text": "các bạn."}]},
 ]}
 
 
-class TestYeuCau(unittest.TestCase):
-    def test_model_transcribe_gui_transcription_config_khong_prompt(self):
-        ch = tao_cau_hinh(model="gemini-3.5-transcribe", che_do_go_chu="verbatim",
-                          ngon_ngu=("vi-VN",), tu_vung=("Data Mining",))
-        yc = ga.tao_yeu_cau(ch, "uri://a", "audio/flac", prompt="bi bo qua")
-        self.assertEqual(yc["input"], [{"type": "audio", "uri": "uri://a", "mime_type": "audio/flac"}])
-        self.assertEqual(yc["generation_config"]["transcription_config"], {
+class TestRequest(unittest.TestCase):
+    def test_transcribe_model_sends_transcription_config_without_prompt(self):
+        cfg = make_config(model="gemini-3.5-transcribe", transcribe_mode="verbatim",
+                          languages=("vi-VN",), vocabulary=("Data Mining",))
+        req_body = ga.build_request(cfg, "uri://a", "audio/flac", prompt="bi bo qua")
+        self.assertEqual(req_body["input"], [{"type": "audio", "uri": "uri://a", "mime_type": "audio/flac"}])
+        self.assertEqual(req_body["generation_config"]["transcription_config"], {
             "mode": {"type": "verbatim"}, "language_codes": ["vi-VN"],
             "custom_vocabulary": ["Data Mining"]})
-        self.assertIs(yc["store"], False)
+        self.assertIs(req_body["store"], False)
 
-    def test_model_da_nang_gui_prompt_truoc_audio(self):
-        ch = tao_cau_hinh(model="gemini-3.8-flash", luu_tren_server=True)
-        yc = ga.tao_yeu_cau(ch, "uri://a", "audio/flac", prompt="Go chu giup.")
-        self.assertEqual(yc["input"][0], {"type": "text", "text": "Go chu giup."})
-        self.assertEqual(yc["input"][1]["type"], "audio")
-        self.assertNotIn("generation_config", yc)
-        self.assertNotIn("store", yc)
+    def test_general_model_sends_prompt_before_audio(self):
+        cfg = make_config(model="gemini-3.8-flash", store_on_server=True)
+        req_body = ga.build_request(cfg, "uri://a", "audio/flac", prompt="Go chu giup.")
+        self.assertEqual(req_body["input"][0], {"type": "text", "text": "Go chu giup."})
+        self.assertEqual(req_body["input"][1]["type"], "audio")
+        self.assertNotIn("generation_config", req_body)
+        self.assertNotIn("store", req_body)
 
-    def test_trich_van_ban_chi_lay_model_output(self):
-        self.assertEqual(ga.doc_ket_qua(KQ_XONG), "Xin chào các bạn.")
+    def test_extract_text_only_takes_model_output(self):
+        self.assertEqual(ga.parse_response(RESULT_DONE), "Xin chào các bạn.")
 
-    def test_status_failed_la_loi_khac(self):
-        with self.assertRaises(ga.LoiGoogleAI) as ctx:
-            ga.doc_ket_qua({"status": "failed", "errors": [{"message": "hong"}]})
-        self.assertEqual(ctx.exception.loai, ga.LOI_KHAC)
+    def test_status_failed_is_other_error(self):
+        with self.assertRaises(ga.GoogleAIError) as ctx:
+            ga.parse_response({"status": "failed", "errors": [{"message": "hong"}]})
+        self.assertEqual(ctx.exception.kind, ga.ERR_OTHER)
         self.assertIn("hong", str(ctx.exception))
 
 
-class TestPhanLoaiLoi(unittest.TestCase):
+class TestErrorClassification(unittest.TestCase):
     def setUp(self):
-        # Moi model mot DieuTiet dung chung ca tien trinh: moi test bat dau sach.
-        ga._DIEU_TIET_THEO_MODEL.clear()
+        # Moi model mot RateLimiter dung chung ca tien trinh: moi test bat dau sach.
+        ga._LIMITERS_BY_MODEL.clear()
 
-    def test_429_la_het_han_muc_kem_retry_delay(self):
-        e = ga.loi_tu_http(429, json.dumps({"error": {
+    def test_429_is_quota_with_retry_delay(self):
+        e = ga.error_from_http(429, json.dumps({"error": {
             "code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota",
             "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "37s"}],
         }}).encode())
-        self.assertEqual(e.loai, ga.LOI_HAN_MUC)
-        self.assertTrue(e.thu_lai_duoc)
-        self.assertEqual(e.cho_giay, 37)
+        self.assertEqual(e.kind, ga.ERR_QUOTA)
+        self.assertTrue(e.is_retryable)
+        self.assertEqual(e.retry_after, 37)
         self.assertIn("RESOURCE_EXHAUSTED", str(e))
 
-    def test_429_thoi_gian_cho_nam_trong_message(self):
+    def test_429_wait_time_in_message(self):
         # Dung nguyen van loi that lay tu nhat ky ngay 2026-09-17.
-        e = ga.loi_tu_http(429, json.dumps({"error": {
+        e = ga.error_from_http(429, json.dumps({"error": {
             "code": 429, "status": "RESOURCE_EXHAUSTED",
             "message": "You exceeded your current quota, please check your plan and billing details.\n"
                        "* Quota exceeded for metric: generativelanguage.googleapis.com/"
                        "generate_content_free_tier_input_token_count, limit: 10000, "
                        "model: gemini-3.5-transcribe\nPlease retry in 55.981490556s."}}).encode())
-        self.assertEqual(e.loai, ga.LOI_HAN_MUC)
-        self.assertAlmostEqual(e.cho_giay, 55.981490556)
-        self.assertEqual(e.vi_pham, [ga.ViPhamHanMuc(
+        self.assertEqual(e.kind, ga.ERR_QUOTA)
+        self.assertAlmostEqual(e.retry_after, 55.981490556)
+        self.assertEqual(e.violations, [ga.QuotaViolation(
             "generativelanguage.googleapis.com/generate_content_free_tier_input_token_count", 10000,
             "gemini-3.5-transcribe")])
-        self.assertTrue(e.vi_pham[0].la_token)
+        self.assertTrue(e.violations[0].is_token)
 
-    def test_thu_lai_cho_dung_thoi_gian_google_yeu_cau(self):
+    def test_retry_waits_as_long_as_google_asks(self):
         audio = os.path.join(tempfile.mkdtemp(), "a.flac")
         with open(audio, "wb") as f:
             f.write(b"x")
-        may_chu = MayChuGia([loi_http(429, {"error": {"message": "Please retry in 55.9s."}}), KQ_XONG])
-        with mock.patch.object(ga, "ngu") as ngu:
-            ga.MayKhach("K", mo_url=may_chu).go_chu(audio, tao_cau_hinh())
-        self.assertAlmostEqual(ngu.call_args[0][0], 57.9)
+        server = FakeServer([http_error(429, {"error": {"message": "Please retry in 55.9s."}}), RESULT_DONE])
+        with mock.patch.object(ga, "sleep") as sleep:
+            ga.Client("K", opener=server).transcribe(audio, make_config())
+        self.assertAlmostEqual(sleep.call_args[0][0], 57.9)
 
-    def test_429_han_muc_ngay_khong_thu_lai_va_ghi_nho(self):
+    def test_429_daily_quota_not_retried_and_recorded(self):
         """Loi that 2026-09-17: limit 25 yeu cau, app gui moi phut mot doan -> han muc NGAY."""
-        import han_muc
+        import quota
         audio = os.path.join(tempfile.mkdtemp(), "a.flac")
         with open(audio, "wb") as f:
             f.write(b"x")
-        thong_bao = ("You exceeded your current quota, please check your plan and billing details.\n"
-                     "* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, "
-                     "limit: 25, model: gemini-3.5-transcribe\nPlease retry in 27.888016836s.")
-        may_chu = MayChuGia([loi_http(429, {"error": {"code": 429, "message": thong_bao}})])
-        so = han_muc.SoTheoDoi(None)
-        kh = ga.MayKhach("K", mo_url=may_chu, so_theo_doi=so)
-        with mock.patch.object(ga, "ngu") as ngu:
-            with self.assertRaises(ga.LoiGoogleAI) as ctx:
-                kh.go_chu(audio, tao_cau_hinh(so_lan_thu_moi_doan=4), model="gemini-3.5-transcribe")
-        self.assertEqual(ctx.exception.loai, ga.LOI_HAN_MUC)
-        self.assertTrue(ctx.exception.theo_ngay)
-        self.assertFalse(ctx.exception.thu_lai_duoc)
-        ngu.assert_not_called()
-        self.assertEqual(so.hoc_duoc("gemini-3.5-transcribe"), {"rpd": 25})
-        self.assertEqual(so.anh_chup()["model"]["gemini-3.5-transcribe"]["dem_loi"], {"han_muc_ngay": 1})
+        message = ("You exceeded your current quota, please check your plan and billing details.\n"
+                   "* Quota exceeded for metric: "
+                   "generativelanguage.googleapis.com/generate_content_free_tier_requests, "
+                   "limit: 25, model: gemini-3.5-transcribe\nPlease retry in 27.888016836s.")
+        server = FakeServer([http_error(429, {"error": {"code": 429, "message": message}})])
+        tracker = quota.QuotaTracker(None)
+        client = ga.Client("K", opener=server, tracker=tracker)
+        with mock.patch.object(ga, "sleep") as sleep:
+            with self.assertRaises(ga.GoogleAIError) as ctx:
+                client.transcribe(audio, make_config(chunk_retries=4), model="gemini-3.5-transcribe")
+        self.assertEqual(ctx.exception.kind, ga.ERR_QUOTA)
+        self.assertTrue(ctx.exception.is_daily)
+        self.assertFalse(ctx.exception.is_retryable)
+        sleep.assert_not_called()
+        self.assertEqual(tracker.learned_limits("gemini-3.5-transcribe"), {"rpd": 25})
+        self.assertEqual(tracker.snapshot()["model"]["gemini-3.5-transcribe"]["dem_loi"], {"han_muc_ngay": 1})
 
-    def test_con_model_du_phong_thi_thu_it_lan_hon(self):
+    def test_fewer_attempts_when_fallback_models_remain(self):
         audio = os.path.join(tempfile.mkdtemp(), "a.flac")
         with open(audio, "wb") as f:
             f.write(b"x")
-        may_chu = MayChuGia([loi_http(500, {"error": {"message": "high demand"}})] * 2 + [KQ_XONG])
-        with mock.patch.object(ga, "ngu"):
-            with self.assertRaises(ga.LoiGoogleAI) as ctx:
-                ga.MayKhach("K", mo_url=may_chu).go_chu(audio, tao_cau_hinh(so_lan_thu_moi_doan=4), so_lan_thu=2)
-        self.assertEqual(ctx.exception.loai, ga.LOI_QUA_TAI)
-        self.assertEqual(len(may_chu.ket_qua_interaction), 1)
+        server = FakeServer([http_error(500, {"error": {"message": "high demand"}})] * 2 + [RESULT_DONE])
+        with mock.patch.object(ga, "sleep"):
+            with self.assertRaises(ga.GoogleAIError) as ctx:
+                ga.Client("K", opener=server).transcribe(audio, make_config(chunk_retries=4), max_attempts=2)
+        self.assertEqual(ctx.exception.kind, ga.ERR_OVERLOAD)
+        self.assertEqual(len(server.interaction_result), 1)
 
-    def test_key_sai_la_loi_cau_hinh(self):
-        e = ga.loi_tu_http(400, json.dumps({"error": {
+    def test_bad_key_is_config_error(self):
+        e = ga.error_from_http(400, json.dumps({"error": {
             "status": "INVALID_ARGUMENT", "message": "API key not valid.",
             "details": [{"reason": "API_KEY_INVALID"}]}}).encode())
-        self.assertEqual(e.loai, ga.LOI_CAU_HINH)
+        self.assertEqual(e.kind, ga.ERR_CONFIG)
         self.assertIn("API_KEY_INVALID", str(e))
 
-    def test_503_than_khong_phai_json(self):
-        e = ga.loi_tu_http(503, b"<html>Service Unavailable</html>")
-        self.assertEqual(e.loai, ga.LOI_QUA_TAI)
+    def test_503_with_non_json_body(self):
+        e = ga.error_from_http(503, b"<html>Service Unavailable</html>")
+        self.assertEqual(e.kind, ga.ERR_OVERLOAD)
 
-    def test_500_high_demand_la_qua_tai(self):
+    def test_500_high_demand_is_overload(self):
         # Nguyen van loi that cua gemini-3.8-flash ngay 2026-09-17.
-        e = ga.loi_tu_http(500, json.dumps({"error": {"code": 500, "message": (
+        e = ga.error_from_http(500, json.dumps({"error": {"code": 500, "message": (
             "gemini-3.8-flash is currently experiencing high demand, spikes in demand are usually temporary. "
             "Please try again later.")}}).encode())
-        self.assertEqual(e.loai, ga.LOI_QUA_TAI)
-        self.assertTrue(e.thu_lai_duoc)
-        self.assertIn(e.loai, ga.CAC_LOI_DOI_MODEL)
-        self.assertFalse(e.dung_hang_doi)
+        self.assertEqual(e.kind, ga.ERR_OVERLOAD)
+        self.assertTrue(e.is_retryable)
+        self.assertIn(e.kind, ga.MODEL_FALLBACK_ERRORS)
+        self.assertFalse(e.stop_queue)
 
-    def test_input_blocked_khong_dung_hang_doi(self):
+    def test_input_blocked_does_not_stop_queue(self):
         # Loi that ngay 2026-09-17: truoc day bi coi la loi cau hinh va dung ca hang doi.
-        e = ga.loi_tu_http(400, json.dumps({"error": {"code": 400, "message": (
+        e = ga.error_from_http(400, json.dumps({"error": {"code": 400, "message": (
             "Input blocked: This request was blocked by Gemini's filters. They can occasionally trigger by "
             "mistake on safe coding, security, or biology-related queries. Please try rephrasing your prompt.")}})
             .encode())
-        self.assertEqual(e.loai, ga.LOI_BI_CHAN)
-        self.assertFalse(e.thu_lai_duoc)
-        self.assertFalse(e.dung_hang_doi)
+        self.assertEqual(e.kind, ga.ERR_BLOCKED)
+        self.assertFalse(e.is_retryable)
+        self.assertFalse(e.stop_queue)
 
-    def test_quota_failure_trong_details(self):
-        e = ga.loi_tu_http(429, json.dumps({"error": {"status": "RESOURCE_EXHAUSTED", "message": "quota", "details": [
-            {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{
-                "quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
-                "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
-                "quotaDimensions": {"model": "gemini-3.8-flash", "location": "global"}, "quotaValue": "20"}]}]}})
+    def test_quota_failure_in_details(self):
+        violation = {
+            "quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+            "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+            "quotaDimensions": {"model": "gemini-3.8-flash", "location": "global"},
+            "quotaValue": "20",
+        }
+        e = ga.error_from_http(429, json.dumps({"error": {
+            "status": "RESOURCE_EXHAUSTED", "message": "quota",
+            "details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [violation]}],
+        }}).encode())
+        self.assertEqual(e.violations[0].unit, "ngay")
+        self.assertEqual((e.violations[0].limit, e.violations[0].model), (20, "gemini-3.8-flash"))
+        self.assertFalse(e.violations[0].is_token)
+
+    def test_model_not_found(self):
+        e = ga.error_from_http(404, json.dumps(
+            {"error": {"message": "models/gemini-9 is not found for API version v1beta"}})
             .encode())
-        self.assertEqual(e.vi_pham[0].theo, "ngay")
-        self.assertEqual((e.vi_pham[0].gioi_han, e.vi_pham[0].model), (20, "gemini-3.8-flash"))
-        self.assertFalse(e.vi_pham[0].la_token)
-
-    def test_model_khong_ton_tai(self):
-        e = ga.loi_tu_http(404, json.dumps({"error": {"message": "models/gemini-9 is not found for API version v1beta"}})
-                           .encode())
-        self.assertEqual(e.loai, ga.LOI_MODEL)
+        self.assertEqual(e.kind, ga.ERR_MODEL)
 
 
-class TestGoChu(unittest.TestCase):
+class TestTranscribe(unittest.TestCase):
     def setUp(self):
-        ga._DIEU_TIET_THEO_MODEL.clear()
+        ga._LIMITERS_BY_MODEL.clear()
         self.tmp = tempfile.TemporaryDirectory()
         self.audio = os.path.join(self.tmp.name, "doan_001.flac")
         with open(self.audio, "wb") as f:
@@ -246,168 +252,168 @@ class TestGoChu(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_tai_len_go_chu_roi_xoa(self):
-        may_chu = MayChuGia([KQ_XONG])
-        kh = ga.MayKhach("KEY123", mo_url=may_chu)
-        van_ban = kh.go_chu(self.audio, tao_cau_hinh())
-        self.assertEqual(van_ban, "Xin chào các bạn.")
-        self.assertEqual([m for m, _ in may_chu.cac_url()], ["POST", "POST", "POST", "DELETE"])
-        bat_dau = may_chu.yeu_cau[0]
-        self.assertEqual(bat_dau.get_header("X-goog-upload-command"), "start")
-        self.assertEqual(bat_dau.get_header("X-goog-upload-header-content-length"), "104")
-        self.assertEqual(bat_dau.get_header("X-goog-api-key"), "KEY123")
-        tai = may_chu.yeu_cau[1]
-        self.assertEqual(tai.get_header("X-goog-upload-command"), "upload, finalize")
-        self.assertEqual(len(tai.data), 104)
-        body = json.loads(may_chu.yeu_cau[2].data)
+    def test_uploads_transcribes_then_deletes(self):
+        server = FakeServer([RESULT_DONE])
+        client = ga.Client("KEY123", opener=server)
+        text = client.transcribe(self.audio, make_config())
+        self.assertEqual(text, "Xin chào các bạn.")
+        self.assertEqual([m for m, _ in server.urls()], ["POST", "POST", "POST", "DELETE"])
+        start = server.request[0]
+        self.assertEqual(start.get_header("X-goog-upload-command"), "start")
+        self.assertEqual(start.get_header("X-goog-upload-header-content-length"), "104")
+        self.assertEqual(start.get_header("X-goog-api-key"), "KEY123")
+        upload_req = server.request[1]
+        self.assertEqual(upload_req.get_header("X-goog-upload-command"), "upload, finalize")
+        self.assertEqual(len(upload_req.data), 104)
+        body = json.loads(server.request[2].data)
         self.assertEqual(body["input"][0]["uri"], "https://g/files/f1")
-        self.assertTrue(may_chu.cac_url()[3][1].endswith("/v1beta/files/f1"))
+        self.assertTrue(server.urls()[3][1].endswith("/v1beta/files/f1"))
 
-    def test_loi_tam_thoi_thu_lai_roi_thanh_cong(self):
-        may_chu = MayChuGia([loi_http(503, {"error": {"message": "overloaded"}}), KQ_XONG])
-        kh = ga.MayKhach("K", mo_url=may_chu)
-        with mock.patch.object(ga, "ngu") as ngu:
-            van_ban = kh.go_chu(self.audio, tao_cau_hinh(so_lan_thu_moi_doan=3))
-        self.assertEqual(van_ban, "Xin chào các bạn.")
-        ngu.assert_called_once()
+    def test_temporary_error_retried_then_succeeds(self):
+        server = FakeServer([http_error(503, {"error": {"message": "overloaded"}}), RESULT_DONE])
+        client = ga.Client("K", opener=server)
+        with mock.patch.object(ga, "sleep") as sleep:
+            text = client.transcribe(self.audio, make_config(chunk_retries=3))
+        self.assertEqual(text, "Xin chào các bạn.")
+        sleep.assert_called_once()
         # Moi lan thu deu xoa file da tai len.
-        self.assertEqual(sum(1 for m, _ in may_chu.cac_url() if m == "DELETE"), 2)
+        self.assertEqual(sum(1 for m, _ in server.urls() if m == "DELETE"), 2)
 
-    def test_het_so_lan_thu_thi_nem_loi_han_muc(self):
-        may_chu = MayChuGia([loi_http(429, {"error": {"message": "q"}})] * 2)
-        kh = ga.MayKhach("K", mo_url=may_chu)
-        with mock.patch.object(ga, "ngu"):
-            with self.assertRaises(ga.LoiGoogleAI) as ctx:
-                kh.go_chu(self.audio, tao_cau_hinh(so_lan_thu_moi_doan=2))
-        self.assertEqual(ctx.exception.loai, ga.LOI_HAN_MUC)
-        self.assertFalse(ctx.exception.theo_ngay)
+    def test_out_of_attempts_raises_quota_error(self):
+        server = FakeServer([http_error(429, {"error": {"message": "q"}})] * 2)
+        client = ga.Client("K", opener=server)
+        with mock.patch.object(ga, "sleep"):
+            with self.assertRaises(ga.GoogleAIError) as ctx:
+                client.transcribe(self.audio, make_config(chunk_retries=2))
+        self.assertEqual(ctx.exception.kind, ga.ERR_QUOTA)
+        self.assertFalse(ctx.exception.is_daily)
 
-    def test_model_khong_ton_tai_khong_thu_lai(self):
-        may_chu = MayChuGia([loi_http(404, {"error": {"message": "model not found"}})])
-        kh = ga.MayKhach("K", mo_url=may_chu)
-        with mock.patch.object(ga, "ngu") as ngu:
-            with self.assertRaises(ga.LoiGoogleAI) as ctx:
-                kh.go_chu(self.audio, tao_cau_hinh(so_lan_thu_moi_doan=4))
-        self.assertEqual(ctx.exception.loai, ga.LOI_MODEL)
-        ngu.assert_not_called()
+    def test_model_not_found_is_not_retried(self):
+        server = FakeServer([http_error(404, {"error": {"message": "model not found"}})])
+        client = ga.Client("K", opener=server)
+        with mock.patch.object(ga, "sleep") as sleep:
+            with self.assertRaises(ga.GoogleAIError) as ctx:
+                client.transcribe(self.audio, make_config(chunk_retries=4))
+        self.assertEqual(ctx.exception.kind, ga.ERR_MODEL)
+        sleep.assert_not_called()
 
-    def test_key_sai_dung_hang_doi(self):
-        e = ga.loi_tu_http(403, json.dumps({"error": {"message": "Permission denied"}}).encode())
-        self.assertEqual(e.loai, ga.LOI_CAU_HINH)
-        self.assertTrue(e.dung_hang_doi)
+    def test_bad_key_stops_queue(self):
+        e = ga.error_from_http(403, json.dumps({"error": {"message": "Permission denied"}}).encode())
+        self.assertEqual(e.kind, ga.ERR_CONFIG)
+        self.assertTrue(e.stop_queue)
 
-    def test_mat_mang_la_tam_thoi(self):
-        def mat_mang(req, timeout=None):
+    def test_network_down_is_temporary(self):
+        def network_down(req, timeout=None):
             raise urllib.error.URLError("getaddrinfo failed")
-        with self.assertRaises(ga.LoiGoogleAI) as ctx:
-            ga.MayKhach("K", mo_url=mat_mang).liet_ke_model()
-        self.assertEqual(ctx.exception.loai, ga.LOI_TAM_THOI)
+        with self.assertRaises(ga.GoogleAIError) as ctx:
+            ga.Client("K", opener=network_down).list_models()
+        self.assertEqual(ctx.exception.kind, ga.ERR_TEMPORARY)
 
-    def test_nut_dung_cat_ngang_luc_cho(self):
-        with self.assertRaises(ga.DaDung):
-            ga.ngu(30, nen_dung=lambda: True)
+    def test_stop_button_interrupts_wait(self):
+        with self.assertRaises(ga.Stopped):
+            ga.sleep(30, should_stop=lambda: True)
 
 
-class DongHoGia:
+class FakeClock:
     def __init__(self):
-        self.bay_gio = 1000.0
+        self.now = 1000.0
 
     def __call__(self):
-        return self.bay_gio
+        return self.now
 
 
-def kq_co_token(so):
-    return dict(KQ_XONG, usage={"total_input_tokens": so, "total_tokens": so + 900})
+def result_with_tokens(tracker):
+    return dict(RESULT_DONE, usage={"total_input_tokens": tracker, "total_tokens": tracker + 900})
 
 
-class TestDieuTiet(unittest.TestCase):
-    def test_uoc_luong_theo_doan_truoc_va_cho_du_han_muc(self):
-        dh = DongHoGia()
-        dt = ga.DieuTiet(dong_ho=dh)
-        self.assertEqual(dt.thoi_gian_can_cho(10000, dt.uoc_luong(600, 10000)), 0)
-        dt.ghi(dh(), 4000, so_giay_audio=600)
-        dh.bay_gio += 20
-        du_kien = dt.uoc_luong(600, 10000)
-        self.assertEqual(du_kien, 4400)
-        self.assertEqual(dt.thoi_gian_can_cho(10000, du_kien), 0)  # 4000 + 4400 <= 10000
-        dt.ghi(dh(), 4000, so_giay_audio=600)
-        dh.bay_gio += 20
+class TestRateLimiter(unittest.TestCase):
+    def test_estimates_from_previous_chunk_and_waits_for_quota(self):
+        clock = FakeClock()
+        limiter = ga.RateLimiter(clock=clock)
+        self.assertEqual(limiter.wait_time(10000, limiter.estimate(600, 10000)), 0)
+        limiter.record(clock(), 4000, audio_seconds=600)
+        clock.now += 20
+        expected = limiter.estimate(600, 10000)
+        self.assertEqual(expected, 4400)
+        self.assertEqual(limiter.wait_time(10000, expected), 0)  # 4000 + 4400 <= 10000
+        limiter.record(clock(), 4000, audio_seconds=600)
+        clock.now += 20
         # 8000 + 4400 > 10000: cho lan gui dau tien ra khoi cua so 60 giay.
-        self.assertAlmostEqual(dt.thoi_gian_can_cho(10000, 4400), 21.0)
-        dh.bay_gio += 21
-        self.assertEqual(dt.thoi_gian_can_cho(10000, 4400), 0)
+        self.assertAlmostEqual(limiter.wait_time(10000, 4400), 21.0)
+        clock.now += 21
+        self.assertEqual(limiter.wait_time(10000, 4400), 0)
 
-    def test_khong_biet_so_token_thi_cach_nhau_mot_phut(self):
-        dh = DongHoGia()
-        dt = ga.DieuTiet(dong_ho=dh)
-        dt.ghi(dh(), 10000, thuc_te=False)
-        self.assertIsNone(dt.token_moi_giay_audio)
-        dh.bay_gio += 15
-        self.assertAlmostEqual(dt.thoi_gian_can_cho(10000, dt.uoc_luong(600, 10000)), 46.0)
+    def test_unknown_token_count_spaces_requests_one_minute(self):
+        clock = FakeClock()
+        limiter = ga.RateLimiter(clock=clock)
+        limiter.record(clock(), 10000, actual=False)
+        self.assertIsNone(limiter.tokens_per_audio_sec)
+        clock.now += 15
+        self.assertAlmostEqual(limiter.wait_time(10000, limiter.estimate(600, 10000)), 46.0)
 
-    def test_doan_lon_hon_han_muc_chi_can_cua_so_trong(self):
-        dh = DongHoGia()
-        dt = ga.DieuTiet(dong_ho=dh)
-        self.assertEqual(dt.thoi_gian_can_cho(10000, 25000), 0)
-        dt.ghi(dh(), 2000, so_giay_audio=60)
-        dh.bay_gio += 30
-        self.assertAlmostEqual(dt.thoi_gian_can_cho(10000, 25000), 31.0)
+    def test_chunk_larger_than_limit_only_needs_empty_window(self):
+        clock = FakeClock()
+        limiter = ga.RateLimiter(clock=clock)
+        self.assertEqual(limiter.wait_time(10000, 25000), 0)
+        limiter.record(clock(), 2000, audio_seconds=60)
+        clock.now += 30
+        self.assertAlmostEqual(limiter.wait_time(10000, 25000), 31.0)
 
-    def test_gioi_han_0_la_khong_cho(self):
-        dt = ga.DieuTiet(dong_ho=DongHoGia())
-        dt.ghi(0, 10 ** 9)
-        self.assertEqual(dt.thoi_gian_can_cho(0, 10 ** 9), 0)
+    def test_zero_limit_means_no_wait(self):
+        limiter = ga.RateLimiter(clock=FakeClock())
+        limiter.record(0, 10 ** 9)
+        self.assertEqual(limiter.wait_time(0, 10 ** 9), 0)
 
-    def test_ba_doan_lien_tiep_khong_dinh_429(self):
+    def test_three_consecutive_chunks_avoid_429(self):
         """Tai hien lan chay that 2026-09-17: doan 3 phai tu cho, khong duoc gui ngay."""
-        dh = DongHoGia()
-        dt = ga.DieuTiet(dong_ho=dh)
+        clock = FakeClock()
+        limiter = ga.RateLimiter(clock=clock)
         audio = os.path.join(tempfile.mkdtemp(), "a.flac")
         with open(audio, "wb") as f:
             f.write(b"x")
-        may_chu = MayChuGia([kq_co_token(4000), kq_co_token(4000), kq_co_token(4000)])
-        kh = ga.MayKhach("K", mo_url=may_chu, dieu_tiet=dt)
-        ch = tao_cau_hinh(gioi_han_token_moi_phut=10000)
-        cac_lan_cho = []
+        server = FakeServer([result_with_tokens(4000), result_with_tokens(4000), result_with_tokens(4000)])
+        client = ga.Client("K", opener=server, limiter=limiter)
+        cfg = make_config(token_rate_limit=10000)
+        waits = []
 
-        def ngu_gia(giay, nen_dung=None):
-            cac_lan_cho.append(round(giay))
-            dh.bay_gio += giay
+        def fake_sleep(sec, should_stop=None):
+            waits.append(round(sec))
+            clock.now += sec
 
-        with mock.patch.object(ga, "ngu", side_effect=ngu_gia):
+        with mock.patch.object(ga, "sleep", side_effect=fake_sleep):
             for _ in range(3):
-                kh.go_chu(audio, ch, so_giay_audio=600)
-                self.assertEqual(kh.so_token_lan_cuoi, 4000)
-                dh.bay_gio += 15  # moi doan Google xu ly mat ~15 giay
+                client.transcribe(audio, cfg, audio_seconds=600)
+                self.assertEqual(client.last_token_count, 4000)
+                clock.now += 15  # moi doan Google xu ly mat ~15 giay
         # Doan 1, 2 gui ngay (tong 8000); doan 3 (uoc 4400) cho doan 1 ra khoi cua so.
-        self.assertEqual(cac_lan_cho, [31])
+        self.assertEqual(waits, [31])
 
-    def test_han_muc_yeu_cau_moi_phut(self):
-        dh = DongHoGia()
-        dt = ga.DieuTiet(dong_ho=dh)
-        self.assertEqual(dt.thoi_gian_can_cho_yeu_cau(2), 0)
-        dt.ghi(dh(), 0)
-        dh.bay_gio += 10
-        dt.ghi(dh(), 0)
-        dh.bay_gio += 10
-        self.assertAlmostEqual(dt.thoi_gian_can_cho_yeu_cau(2), 41.0)   # lan dau (t=0) ra khoi cua so luc 61
-        self.assertEqual(dt.thoi_gian_can_cho_yeu_cau(3), 0)
-        self.assertEqual(dt.so_yeu_cau(), 2)
+    def test_requests_per_minute_limit(self):
+        clock = FakeClock()
+        limiter = ga.RateLimiter(clock=clock)
+        self.assertEqual(limiter.request_wait_time(2), 0)
+        limiter.record(clock(), 0)
+        clock.now += 10
+        limiter.record(clock(), 0)
+        clock.now += 10
+        self.assertAlmostEqual(limiter.request_wait_time(2), 41.0)   # lan dau (t=0) ra khoi cua so luc 61
+        self.assertEqual(limiter.request_wait_time(3), 0)
+        self.assertEqual(limiter.request_count(), 2)
 
-    def test_bi_429_thi_coi_ca_phut_da_day(self):
-        dh = DongHoGia()
-        dt = ga.DieuTiet(dong_ho=dh)
+    def test_429_marks_whole_minute_as_full(self):
+        clock = FakeClock()
+        limiter = ga.RateLimiter(clock=clock)
         audio = os.path.join(tempfile.mkdtemp(), "a.flac")
         with open(audio, "wb") as f:
             f.write(b"x")
-        may_chu = MayChuGia([loi_http(429, {"error": {"message": "quota"}})])
-        kh = ga.MayKhach("K", mo_url=may_chu, dieu_tiet=dt)
-        with self.assertRaises(ga.LoiGoogleAI):
-            kh.go_chu(audio, tao_cau_hinh(gioi_han_token_moi_phut=10000, so_lan_thu_moi_doan=1))
-        self.assertEqual(dt.da_dung(), 10000)
+        server = FakeServer([http_error(429, {"error": {"message": "quota"}})])
+        client = ga.Client("K", opener=server, limiter=limiter)
+        with self.assertRaises(ga.GoogleAIError):
+            client.transcribe(audio, make_config(token_rate_limit=10000, chunk_retries=1))
+        self.assertEqual(limiter.tokens_used(), 10000)
 
 
-KQ_CO_TU = {"id": "int_2", "status": "completed", "steps": [
+RESULT_WITH_WORDS = {"id": "int_2", "status": "completed", "steps": [
     {"type": "model_output", "content": [{
         "type": "text", "text": "Hello world",
         "annotations": [
@@ -420,105 +426,105 @@ KQ_CO_TU = {"id": "int_2", "status": "completed", "steps": [
 ]}
 
 
-class TestNguoiNoiVaFileKem(unittest.TestCase):
+class TestSpeakersAndAttachments(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.audio = os.path.join(self.tmp.name, "doan_001.flac")
-        self.ban_do = os.path.join(self.tmp.name, "doan_001.nguoi_noi.txt")
+        self.time_map = os.path.join(self.tmp.name, "doan_001.nguoi_noi.txt")
         with open(self.audio, "wb") as f:
             f.write(b"fLaC" + b"\0" * 10)
-        with open(self.ban_do, "w", encoding="utf-8") as f:
+        with open(self.time_map, "w", encoding="utf-8") as f:
             f.write("00:00.0 - 00:05.0  Giảng viên\n")
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_transcribe_tach_nguoi_noi_ep_verbatim_va_bo_tu_vung(self):
-        ch = tao_cau_hinh(che_do_go_chu="smart", ngon_ngu=("vi-VN",), tu_vung=("SVM",))
-        yc = ga.tao_yeu_cau(ch, "uri://a", "audio/flac", model="gemini-3.5-transcribe",
-                            tach_nguoi_noi=True, moc_tung_tu=True)
-        self.assertEqual(yc["generation_config"]["transcription_config"], {
+    def test_transcribe_diarize_forces_verbatim_and_drops_vocabulary(self):
+        cfg = make_config(transcribe_mode="smart", languages=("vi-VN",), vocabulary=("SVM",))
+        req_body = ga.build_request(cfg, "uri://a", "audio/flac", model="gemini-3.5-transcribe",
+                                    diarize=True, word_timestamps=True)
+        self.assertEqual(req_body["generation_config"]["transcription_config"], {
             "mode": {"type": "verbatim", "diarization_mode": "speaker",
                      "timestamp_granularities": ["word"]},
             "language_codes": ["vi-VN"]})
 
-    def test_transcribe_chi_moc_tung_tu(self):
-        ch = tao_cau_hinh(che_do_go_chu="verbatim")
-        yc = ga.tao_yeu_cau(ch, "uri://a", "audio/flac", model="gemini-3.5-transcribe", moc_tung_tu=True)
-        self.assertEqual(yc["generation_config"]["transcription_config"]["mode"],
+    def test_transcribe_word_timestamps_only(self):
+        cfg = make_config(transcribe_mode="verbatim")
+        req_body = ga.build_request(cfg, "uri://a", "audio/flac", model="gemini-3.5-transcribe", word_timestamps=True)
+        self.assertEqual(req_body["generation_config"]["transcription_config"]["mode"],
                          {"type": "verbatim", "timestamp_granularities": ["word"]})
 
-    def test_model_da_nang_gui_prompt_audio_roi_tai_lieu(self):
-        ch = tao_cau_hinh(model="gemini-3.5-transcribe")
-        yc = ga.tao_yeu_cau(ch, "uri://a", "audio/flac", "P", model="gemini-3.8-flash",
-                            tai_lieu=("uri://b", "text/plain"))
-        self.assertEqual(yc["model"], "gemini-3.8-flash")
-        self.assertEqual([p["type"] for p in yc["input"]], ["text", "audio", "document"])
-        self.assertEqual(yc["input"][2], {"type": "document", "uri": "uri://b", "mime_type": "text/plain"})
+    def test_general_model_sends_prompt_audio_then_document(self):
+        cfg = make_config(model="gemini-3.5-transcribe")
+        req_body = ga.build_request(cfg, "uri://a", "audio/flac", "P", model="gemini-3.8-flash",
+                                    document=("uri://b", "text/plain"))
+        self.assertEqual(req_body["model"], "gemini-3.8-flash")
+        self.assertEqual([p["type"] for p in req_body["input"]], ["text", "audio", "document"])
+        self.assertEqual(req_body["input"][2], {"type": "document", "uri": "uri://b", "mime_type": "text/plain"})
 
-    def test_ban_do_chen_vao_prompt(self):
-        yc = ga.tao_yeu_cau(tao_cau_hinh(), "uri://a", "audio/flac", "P", model="gemini-3.8-flash",
-                            van_ban_kem="00:00.0 - 00:05.0  A")
-        self.assertTrue(yc["input"][0]["text"].endswith("SPEAKER MAP:\n00:00.0 - 00:05.0  A"))
-        self.assertEqual(len(yc["input"]), 2)
+    def test_speaker_map_inlined_into_prompt(self):
+        req_body = ga.build_request(make_config(), "uri://a", "audio/flac", "P", model="gemini-3.8-flash",
+                                    attached_text="00:00.0 - 00:05.0  A")
+        self.assertTrue(req_body["input"][0]["text"].endswith("SPEAKER MAP:\n00:00.0 - 00:05.0  A"))
+        self.assertEqual(len(req_body["input"]), 2)
 
-    def test_trich_tu(self):
-        self.assertEqual(ga.trich_tu(KQ_CO_TU), [
+    def test_extract_words(self):
+        self.assertEqual(ga.extract_words(RESULT_WITH_WORDS), [
             {"tu": "Hello", "nguoi_noi": "spk_1", "bat_dau": 0.1, "ket_thuc": 0.45},
             {"tu": "world", "nguoi_noi": "spk_2", "bat_dau": 0.5, "ket_thuc": 0.85},
         ])
-        self.assertEqual(ga._giay({"seconds": "2", "nanos": 500000000}), 2.5)
+        self.assertEqual(ga._to_seconds({"seconds": "2", "nanos": 500000000}), 2.5)
 
-    def test_tai_len_ca_hai_file_roi_xoa_ca_hai(self):
-        ten = iter(["files/au", "files/bd"])
-        yeu_cau = []
+    def test_uploads_both_files_then_deletes_both(self):
+        name = iter(["files/au", "files/bd"])
+        request = []
 
-        def may_chu(req, timeout=None):
-            yeu_cau.append(req)
+        def server(req, timeout=None):
+            request.append(req)
             url = req.full_url
             if url.endswith("/upload/v1beta/files"):
-                return PhanHoi({}, hdr=headers(X_Goog_Upload_URL="https://upload.example/x"))
+                return FakeResponse({}, hdr=headers(X_Goog_Upload_URL="https://upload.example/x"))
             if url == "https://upload.example/x":
-                n = next(ten)
-                return PhanHoi({"file": {"name": n, "uri": "https://g/" + n, "state": "ACTIVE",
-                                         "mimeType": "text/plain" if n.endswith("bd") else "audio/flac"}})
+                n = next(name)
+                return FakeResponse({"file": {"name": n, "uri": "https://g/" + n, "state": "ACTIVE",
+                                              "mimeType": "text/plain" if n.endswith("bd") else "audio/flac"}})
             if url.endswith("/interactions"):
-                return PhanHoi(KQ_XONG)
-            return PhanHoi({})
+                return FakeResponse(RESULT_DONE)
+            return FakeResponse({})
 
-        kh = ga.MayKhach("K", mo_url=may_chu)
-        van_ban = kh.go_chu(self.audio, tao_cau_hinh(), "P", model="gemini-3.8-flash", file_kem=self.ban_do)
-        self.assertEqual(van_ban, "Xin chào các bạn.")
-        tai_ban_do = yeu_cau[2]
-        self.assertEqual(tai_ban_do.get_header("X-goog-upload-header-content-type"), "text/plain")
-        body = json.loads(next(r for r in yeu_cau if r.full_url.endswith("/interactions")).data)
+        client = ga.Client("K", opener=server)
+        text = client.transcribe(self.audio, make_config(), "P", model="gemini-3.8-flash", attachment=self.time_map)
+        self.assertEqual(text, "Xin chào các bạn.")
+        map_upload = request[2]
+        self.assertEqual(map_upload.get_header("X-goog-upload-header-content-type"), "text/plain")
+        body = json.loads(next(r for r in request if r.full_url.endswith("/interactions")).data)
         self.assertEqual(body["input"][2]["uri"], "https://g/files/bd")
-        self.assertEqual(sorted(r.full_url.rsplit("/", 1)[1] for r in yeu_cau if r.get_method() == "DELETE"),
+        self.assertEqual(sorted(r.full_url.rsplit("/", 1)[1] for r in request if r.get_method() == "DELETE"),
                          ["au", "bd"])
 
 
 class TestApiKey(unittest.TestCase):
-    def test_file_uu_tien_hon_bien_moi_truong(self):
+    def test_file_takes_priority_over_env_var(self):
         with tempfile.TemporaryDirectory() as d:
             with mock.patch.dict(os.environ, {"LOCALAPPDATA": d, "GEMINI_API_KEY": "tu_env"}):
-                self.assertEqual(ga.nguon_api_key(), ("tu_env", "GEMINI_API_KEY"))
-                ga.luu_api_key("  tu_file  ")
-                self.assertEqual(ga.lay_api_key(), "tu_file")
-                ga.luu_api_key("")
-                self.assertEqual(ga.lay_api_key(), "tu_env")
+                self.assertEqual(ga.api_key_source(), ("tu_env", "GEMINI_API_KEY"))
+                ga.save_api_key("  tu_file  ")
+                self.assertEqual(ga.get_api_key(), "tu_file")
+                ga.save_api_key("")
+                self.assertEqual(ga.get_api_key(), "tu_env")
 
-    def test_dung_lai_key_cua_google_ai_transcribe(self):
+    def test_reuses_google_ai_transcribe_key(self):
         with tempfile.TemporaryDirectory() as d:
-            env = {k: v for k, v in os.environ.items() if k not in ga.BIEN_MOI_TRUONG}
+            env = {k: v for k, v in os.environ.items() if k not in ga.ENV_API_KEYS}
             env["LOCALAPPDATA"] = d
             with mock.patch.dict(os.environ, env, clear=True):
-                self.assertEqual(ga.nguon_api_key(), (None, None))
+                self.assertEqual(ga.api_key_source(), (None, None))
                 os.makedirs(os.path.join(d, "GoogleAITranscribe"))
-                with open(ga.duong_dan_key_google_ai_transcribe(), "w", encoding="utf-8") as f:
+                with open(ga.google_ai_transcribe_key_path(), "w", encoding="utf-8") as f:
                     f.write("key_gait\n")
-                self.assertEqual(ga.nguon_api_key(), ("key_gait", ga.duong_dan_key_google_ai_transcribe()))
-                ga.luu_api_key("key_guzz")
-                self.assertEqual(ga.lay_api_key(), "key_guzz")
+                self.assertEqual(ga.api_key_source(), ("key_gait", ga.google_ai_transcribe_key_path()))
+                ga.save_api_key("key_guzz")
+                self.assertEqual(ga.get_api_key(), "key_guzz")
 
 
 if __name__ == "__main__":

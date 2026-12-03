@@ -12,7 +12,7 @@ from PySide6.QtCore import QObject, Signal
 
 
 class QtLogHandler(logging.Handler, QObject):
-    dong_moi = Signal(str, int)
+    new_line = Signal(str, int)
 
     def __init__(self):
         logging.Handler.__init__(self)
@@ -26,4 +26,4 @@ class QtLogHandler(logging.Handler, QObject):
             msg = self.format(record)
         except Exception:
             msg = record.getMessage()
-        self.dong_moi.emit(msg, record.levelno)
+        self.new_line.emit(msg, record.levelno)

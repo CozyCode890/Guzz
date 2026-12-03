@@ -42,13 +42,13 @@ class _PROPVARIANT(ctypes.Structure):
                 ("r3", ctypes.c_ulong), ("p", ctypes.c_void_p), ("pad", ctypes.c_void_p)]
 
 
-def _guid(chuoi: str) -> _GUID:
+def _guid(text: str) -> _GUID:
     g = _GUID()
-    ctypes.windll.ole32.CLSIDFromString(chuoi, ctypes.byref(g))
+    ctypes.windll.ole32.CLSIDFromString(text, ctypes.byref(g))
     return g
 
 
-def dat_app_id_tien_trinh() -> None:
+def set_process_app_id() -> None:
     """Dat AppUserModelID cap tien trinh. Du khong an voi Python ban Store, van
     can cho Python thuong va cho ban dong goi thanh .exe sau nay."""
     if sys.platform != "win32":
@@ -59,7 +59,7 @@ def dat_app_id_tien_trinh() -> None:
         pass
 
 
-def dat_app_id_cua_so(hwnd: int) -> bool:
+def set_window_app_id(hwnd: int) -> bool:
     """Dat AppUserModelID cho mot cua so cu the. Tra ve True neu thanh cong."""
     if sys.platform != "win32":
         return False
@@ -82,15 +82,15 @@ def dat_app_id_cua_so(hwnd: int) -> bool:
                                       ctypes.POINTER(_PROPVARIANT))(vtbl[6])
         Commit = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p)(vtbl[7])
 
-        cap_phat = ctypes.windll.ole32.CoTaskMemAlloc
-        cap_phat.restype = ctypes.c_void_p          # bat buoc, neu khong con tro 64-bit bi cat
-        cap_phat.argtypes = [ctypes.c_size_t]
+        co_task_mem_alloc = ctypes.windll.ole32.CoTaskMemAlloc
+        co_task_mem_alloc.restype = ctypes.c_void_p          # bat buoc, neu khong con tro 64-bit bi cat
+        co_task_mem_alloc.argtypes = [ctypes.c_size_t]
 
         pv = _PROPVARIANT()
         pv.vt = _VT_LPWSTR
-        so_byte = (len(APP_USER_MODEL_ID) + 1) * 2
-        pv.p = cap_phat(so_byte)
-        ctypes.memmove(pv.p, ctypes.create_unicode_buffer(APP_USER_MODEL_ID), so_byte)
+        num_bytes = (len(APP_USER_MODEL_ID) + 1) * 2
+        pv.p = co_task_mem_alloc(num_bytes)
+        ctypes.memmove(pv.p, ctypes.create_unicode_buffer(APP_USER_MODEL_ID), num_bytes)
         try:
             SetValue(store, ctypes.byref(PKEY_AppUserModel_ID), ctypes.byref(pv))
             Commit(store)

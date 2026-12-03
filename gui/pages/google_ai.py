@@ -11,442 +11,442 @@ from qfluentwidgets import (
     FluentIcon, InfoBar, InfoBarPosition, IndeterminateProgressRing, HyperlinkButton,
 )
 
-import cau_hinh as chh
+import config
 import google_ai as ga
 import model_ui
-from paths import APP_DIR, CONFIG_PATH, tuyet_doi
-from i18n import tr, bo_dich
+from paths import APP_DIR, CONFIG_PATH, to_abs_path
+from i18n import tr, translator
 import config_io as cio
-from luong import LuongKiemTraKetNoi
-from su_kien import su_kien
-from widgets import MAU_LOI, Hang, HangSwitch, TheNhom, TrangCuon, bool_txt, chu_goi_y
+from threads import CheckConnectionThread
+from events import events
+from widgets import ERROR_COLOR, SettingRow, SwitchRow, GroupCard, ScrollPage, bool_txt, hint_label
 
-TEN_TRANG = "google"
-MODEL_GOI_Y = model_ui.MODEL_GOI_Y
-
-
-def _so_nguyen(tu, den, buoc=1, rong=None):
-    o = SpinBox()
-    o.setRange(tu, den)
-    o.setSingleStep(buoc)
-    if rong:
-        o.setMinimumWidth(rong)
-    return o
+PAGE_NAME = "google"
+SUGGESTED_MODELS = model_ui.SUGGESTED_MODELS
 
 
-class TrangGoogleAI(TrangCuon):
+def _int_spin(low, high, step=1, width=None):
+    field = SpinBox()
+    field.setRange(low, high)
+    field.setSingleStep(step)
+    if width:
+        field.setMinimumWidth(width)
+    return field
+
+
+class GoogleAIPage(ScrollPage):
     def __init__(self, parent=None):
         super().__init__("googleInterface", parent)
-        khung, root = self.khung, self.root
-        self.luong_kiem_tra = None
-        self._ch = chh.CauHinh()
-        self._model_tu_key: list[str] = []
-        self._cho_lam_moi = False
-        self._cho_nap = False
+        frame, root = self.frame, self.root
+        self.check_thread = None
+        self._cfg = config.Config()
+        self._models_from_key: list[str] = []
+        self._refresh_pending = False
+        self._reload_pending = False
 
-        self.tieu_de = TitleLabel(tr("google_title"), khung)
-        root.addWidget(self.tieu_de)
+        self.title = TitleLabel(tr("google_title"), frame)
+        root.addWidget(self.title)
 
         # ---- API key ----
-        the_key = CardWidget(khung)
-        lay_key = QVBoxLayout(the_key)
-        self.nhan_key = StrongBodyLabel(tr("google_key_section"), the_key)
-        lay_key.addWidget(self.nhan_key)
-        self.goi_y_key = chu_goi_y("google_key_hint", the_key, ga.duong_dan_file_api_key())
-        lay_key.addWidget(self.goi_y_key)
+        key_card = CardWidget(frame)
+        key_layout = QVBoxLayout(key_card)
+        self.label_key = StrongBodyLabel(tr("google_key_section"), key_card)
+        key_layout.addWidget(self.label_key)
+        self.hint_key = hint_label("google_key_hint", key_card, ga.api_key_file_path())
+        key_layout.addWidget(self.hint_key)
 
-        hang_key = QHBoxLayout()
-        self.o_key = PasswordLineEdit(the_key)
-        self.o_key.setPlaceholderText(tr("google_key_placeholder"))
-        self.nut_luu_key = PrimaryPushButton(FluentIcon.SAVE, tr("google_btn_save_key"), the_key)
-        self.nut_xoa_key = PushButton(FluentIcon.DELETE, tr("google_btn_delete_key"), the_key)
-        self.nut_kiem_tra = PushButton(FluentIcon.CONNECT, tr("google_btn_check"), the_key)
-        self.nut_luu_key.clicked.connect(self._luu_key)
-        self.nut_xoa_key.clicked.connect(self._xoa_key)
-        self.nut_kiem_tra.clicked.connect(self._kiem_tra)
-        hang_key.addWidget(self.o_key, 1)
-        hang_key.addWidget(self.nut_luu_key)
-        hang_key.addWidget(self.nut_xoa_key)
-        hang_key.addWidget(self.nut_kiem_tra)
-        lay_key.addLayout(hang_key)
+        key_row = QHBoxLayout()
+        self.key_edit = PasswordLineEdit(key_card)
+        self.key_edit.setPlaceholderText(tr("google_key_placeholder"))
+        self.btn_save_key = PrimaryPushButton(FluentIcon.SAVE, tr("google_btn_save_key"), key_card)
+        self.btn_delete_key = PushButton(FluentIcon.DELETE, tr("google_btn_delete_key"), key_card)
+        self.btn_check = PushButton(FluentIcon.CONNECT, tr("google_btn_check"), key_card)
+        self.btn_save_key.clicked.connect(self._save_key)
+        self.btn_delete_key.clicked.connect(self._delete_key)
+        self.btn_check.clicked.connect(self._check)
+        key_row.addWidget(self.key_edit, 1)
+        key_row.addWidget(self.btn_save_key)
+        key_row.addWidget(self.btn_delete_key)
+        key_row.addWidget(self.btn_check)
+        key_layout.addLayout(key_row)
 
-        hang_trang_thai = QHBoxLayout()
-        self.vong_cho = IndeterminateProgressRing(the_key)
-        self.vong_cho.setFixedSize(16, 16)
-        self.vong_cho.setStrokeWidth(2)
-        self.vong_cho.setVisible(False)
-        self.nhan_trang_thai_key = CaptionLabel("", the_key)
-        self.nhan_trang_thai_key.setWordWrap(True)
-        self.link_key = HyperlinkButton("https://aistudio.google.com/apikey", tr("google_link_get_key"), the_key)
-        hang_trang_thai.addWidget(self.vong_cho)
-        hang_trang_thai.addWidget(self.nhan_trang_thai_key, 1)
-        hang_trang_thai.addWidget(self.link_key)
-        lay_key.addLayout(hang_trang_thai)
-        root.addWidget(the_key)
+        status_row = QHBoxLayout()
+        self.spinner = IndeterminateProgressRing(key_card)
+        self.spinner.setFixedSize(16, 16)
+        self.spinner.setStrokeWidth(2)
+        self.spinner.setVisible(False)
+        self.key_status_label = CaptionLabel("", key_card)
+        self.key_status_label.setWordWrap(True)
+        self.link_key = HyperlinkButton("https://aistudio.google.com/apikey", tr("google_link_get_key"), key_card)
+        status_row.addWidget(self.spinner)
+        status_row.addWidget(self.key_status_label, 1)
+        status_row.addWidget(self.link_key)
+        key_layout.addLayout(status_row)
+        root.addWidget(key_card)
 
         # ---- Model ----
-        the_model = CardWidget(khung)
-        lay_model = QVBoxLayout(the_model)
-        self.nhan_model = StrongBodyLabel(tr("google_model_section"), the_model)
-        lay_model.addWidget(self.nhan_model)
-        self.o_model = EditableComboBox()
-        self.o_model.setMinimumWidth(320)
-        self.o_model.currentTextChanged.connect(self._cap_nhat_theo_model)
-        self.o_che_do = ComboBox()
-        self.o_che_do.addItems([tr("google_mode_smart"), tr("google_mode_verbatim")])
-        self.o_ngon_ngu = LineEdit()
-        self.o_ngon_ngu.setPlaceholderText("vi-VN, en-US")
-        self.o_tu_vung = LineEdit()
-        self.o_tu_vung.setPlaceholderText("Data Mining, decision tree, overfitting")
-        self.hang_model = Hang("google_model", self.o_model, the_model)
-        self.hang_che_do = Hang("google_mode", self.o_che_do, the_model)
-        self.hang_ngon_ngu = Hang("google_language", self.o_ngon_ngu, the_model, gian=True)
-        self.hang_tu_vung = Hang("google_vocabulary", self.o_tu_vung, the_model, gian=True)
-        lay_model.addWidget(self.hang_model)
-        self.nhan_khoa_model = CaptionLabel("", the_model)
-        self.nhan_khoa_model.setWordWrap(True)
-        self.nhan_khoa_model.setTextColor(*MAU_LOI)
-        lay_model.addWidget(self.nhan_khoa_model)
-        for h in (self.hang_che_do, self.hang_ngon_ngu, self.hang_tu_vung):
-            lay_model.addWidget(h)
-        self.goi_y_model = chu_goi_y("google_model_hint", the_model)
-        lay_model.addWidget(self.goi_y_model)
-        self.goi_y_rang_buoc = CaptionLabel("", the_model)
-        self.goi_y_rang_buoc.setWordWrap(True)
-        lay_model.addWidget(self.goi_y_rang_buoc)
-        root.addWidget(the_model)
+        model_card = CardWidget(frame)
+        model_layout = QVBoxLayout(model_card)
+        self.model_label = StrongBodyLabel(tr("google_model_section"), model_card)
+        model_layout.addWidget(self.model_label)
+        self.model_combo = EditableComboBox()
+        self.model_combo.setMinimumWidth(320)
+        self.model_combo.currentTextChanged.connect(self._on_model_text_changed)
+        self.mode_combo = ComboBox()
+        self.mode_combo.addItems([tr("google_mode_smart"), tr("google_mode_verbatim")])
+        self.languages_edit = LineEdit()
+        self.languages_edit.setPlaceholderText("vi-VN, en-US")
+        self.vocabulary_edit = LineEdit()
+        self.vocabulary_edit.setPlaceholderText("Data Mining, decision tree, overfitting")
+        self.model_row = SettingRow("google_model", self.model_combo, model_card)
+        self.mode_row = SettingRow("google_mode", self.mode_combo, model_card)
+        self.languages_row = SettingRow("google_language", self.languages_edit, model_card, stretch=True)
+        self.vocabulary_row = SettingRow("google_vocabulary", self.vocabulary_edit, model_card, stretch=True)
+        model_layout.addWidget(self.model_row)
+        self.model_lock_label = CaptionLabel("", model_card)
+        self.model_lock_label.setWordWrap(True)
+        self.model_lock_label.setTextColor(*ERROR_COLOR)
+        model_layout.addWidget(self.model_lock_label)
+        for h in (self.mode_row, self.languages_row, self.vocabulary_row):
+            model_layout.addWidget(h)
+        self.model_hint = hint_label("google_model_hint", model_card)
+        model_layout.addWidget(self.model_hint)
+        self.constraint_hint = CaptionLabel("", model_card)
+        self.constraint_hint.setWordWrap(True)
+        model_layout.addWidget(self.constraint_hint)
+        root.addWidget(model_card)
 
         # ---- Tu doi model ----
-        self.the_doi = the = TheNhom("google_fallback_section", "google_fallback_hint", khung)
-        root.addWidget(the)
-        self.hang_tu_doi = the.them(HangSwitch("google_fallback_enable", parent=the))
-        self.o_du_phong = LineEdit()
-        self.o_du_phong.setPlaceholderText(", ".join(chh.MODEL_DU_PHONG_MAC_DINH))
+        self.fallback_card = card = GroupCard("google_fallback_section", "google_fallback_hint", frame)
+        root.addWidget(card)
+        self.auto_switch_row = card.add(SwitchRow("google_fallback_enable", parent=card))
+        self.fallback_edit = LineEdit()
+        self.fallback_edit.setPlaceholderText(", ".join(config.DEFAULT_FALLBACK_MODELS))
         # Cho go xong hang moi dung lai chuoi model: moi lan dung lai la mot luot hoi
         # trang thai khoa cua tung model, go tung chu ma tinh lai thi phi.
-        self._dong_ho_chuoi = QTimer(self)
-        self._dong_ho_chuoi.setSingleShot(True)
-        self._dong_ho_chuoi.setInterval(300)
-        self._dong_ho_chuoi.timeout.connect(self._cap_nhat_chuoi)
-        self.o_du_phong.textChanged.connect(lambda _: self._dong_ho_chuoi.start())
-        self.hang_du_phong = the.them(Hang("google_fallback_models", self.o_du_phong, the, gian=True))
-        self.nhan_chuoi = chu_goi_y("", the)
-        the.lay.addWidget(self.nhan_chuoi)
-        self.o_so_lan_doi = _so_nguyen(1, 10)
-        self.o_phut_khoa = _so_nguyen(0, 1440, 5)
-        self.o_doi_khi_cho = _so_nguyen(0, 3600, 10)
-        self.o_cho_toi_da = _so_nguyen(0, 1440, 5)
-        self.hang_so_lan_doi = the.them(Hang("google_fallback_retries", self.o_so_lan_doi, the))
-        self.hang_phut_khoa = the.them(Hang("google_fallback_overload_lock", self.o_phut_khoa, the))
-        self.hang_quay_lai = the.them(HangSwitch("google_fallback_return", "google_fallback_return_hint", the))
-        self.hang_doi_khi_cho = the.them(Hang("google_fallback_wait_switch", self.o_doi_khi_cho, the))
-        self.hang_cho_toi_da = the.them(Hang("google_fallback_max_wait", self.o_cho_toi_da, the))
-        self.hang_khoa_truoc = the.them(HangSwitch("google_fallback_proactive", parent=the))
-        self.hang_tu_doi.switch.checkedChanged.connect(self._bat_tat_doi_model)
+        self._chain_timer = QTimer(self)
+        self._chain_timer.setSingleShot(True)
+        self._chain_timer.setInterval(300)
+        self._chain_timer.timeout.connect(self._update_chain)
+        self.fallback_edit.textChanged.connect(lambda _: self._chain_timer.start())
+        self.fallback_row = card.add(SettingRow("google_fallback_models", self.fallback_edit, card, stretch=True))
+        self.chain_label = hint_label("", card)
+        card.box.addWidget(self.chain_label)
+        self.retries_spin = _int_spin(1, 10)
+        self.overload_lock_spin = _int_spin(0, 1440, 5)
+        self.switch_wait_spin = _int_spin(0, 3600, 10)
+        self.max_wait_spin = _int_spin(0, 1440, 5)
+        self.retries_row = card.add(SettingRow("google_fallback_retries", self.retries_spin, card))
+        self.overload_lock_row = card.add(SettingRow("google_fallback_overload_lock", self.overload_lock_spin, card))
+        self.return_row = card.add(SwitchRow("google_fallback_return", "google_fallback_return_hint", card))
+        self.switch_wait_row = card.add(SettingRow("google_fallback_wait_switch", self.switch_wait_spin, card))
+        self.max_wait_row = card.add(SettingRow("google_fallback_max_wait", self.max_wait_spin, card))
+        self.proactive_row = card.add(SwitchRow("google_fallback_proactive", parent=card))
+        self.auto_switch_row.switch.checkedChanged.connect(self._toggle_auto_switch)
 
         # ---- Prompt ----
-        self.the_prompt = CardWidget(khung)
-        lay_prompt = QVBoxLayout(self.the_prompt)
-        hang_prompt = QHBoxLayout()
-        self.nhan_prompt = StrongBodyLabel(tr("google_prompt_section"), self.the_prompt)
-        self.nut_prompt_mac_dinh = PushButton(FluentIcon.RETURN, tr("common_restore_default"), self.the_prompt)
-        self.nut_prompt_mac_dinh.clicked.connect(self._prompt_mac_dinh)
-        hang_prompt.addWidget(self.nhan_prompt, 1)
-        hang_prompt.addWidget(self.nut_prompt_mac_dinh)
-        lay_prompt.addLayout(hang_prompt)
-        self.o_prompt = PlainTextEdit(self.the_prompt)
-        self.o_prompt.setMinimumHeight(170)
-        lay_prompt.addWidget(self.o_prompt)
-        root.addWidget(self.the_prompt)
+        self.prompt_card = CardWidget(frame)
+        prompt_layout = QVBoxLayout(self.prompt_card)
+        prompt_row = QHBoxLayout()
+        self.prompt_label = StrongBodyLabel(tr("google_prompt_section"), self.prompt_card)
+        self.btn_reload_prompt = PushButton(FluentIcon.RETURN, tr("common_restore_default"), self.prompt_card)
+        self.btn_reload_prompt.clicked.connect(self._reload_prompt)
+        prompt_row.addWidget(self.prompt_label, 1)
+        prompt_row.addWidget(self.btn_reload_prompt)
+        prompt_layout.addLayout(prompt_row)
+        self.prompt_edit = PlainTextEdit(self.prompt_card)
+        self.prompt_edit.setMinimumHeight(170)
+        prompt_layout.addWidget(self.prompt_edit)
+        root.addWidget(self.prompt_card)
 
         # ---- Gui yeu cau ----
-        the_gui = CardWidget(khung)
-        lay_gui = QVBoxLayout(the_gui)
-        self.nhan_gui = StrongBodyLabel(tr("google_request_section"), the_gui)
-        lay_gui.addWidget(self.nhan_gui)
-        self.hang_luu_server = HangSwitch("google_store", parent=the_gui)
-        self.hang_xoa_file = HangSwitch("google_delete_remote", parent=the_gui)
-        self.o_timeout = _so_nguyen(60, 3600, 60)
-        self.o_so_lan = _so_nguyen(1, 10)
-        self.o_token_phut = _so_nguyen(0, 100_000_000, 1000, 160)
-        self.hang_so = [
-            Hang("google_timeout", self.o_timeout, the_gui),
-            Hang("google_retries", self.o_so_lan, the_gui),
-            Hang("google_token_limit", self.o_token_phut, the_gui),
+        request_card = CardWidget(frame)
+        request_layout = QVBoxLayout(request_card)
+        self.request_label = StrongBodyLabel(tr("google_request_section"), request_card)
+        request_layout.addWidget(self.request_label)
+        self.store_row = SwitchRow("google_store", parent=request_card)
+        self.delete_remote_row = SwitchRow("google_delete_remote", parent=request_card)
+        self.timeout_spin = _int_spin(60, 3600, 60)
+        self.attempts_spin = _int_spin(1, 10)
+        self.token_limit_spin = _int_spin(0, 100_000_000, 1000, 160)
+        self.number_rows = [
+            SettingRow("google_timeout", self.timeout_spin, request_card),
+            SettingRow("google_retries", self.attempts_spin, request_card),
+            SettingRow("google_token_limit", self.token_limit_spin, request_card),
         ]
-        for h in (self.hang_luu_server, self.hang_xoa_file, *self.hang_so):
-            lay_gui.addWidget(h)
-        self.goi_y_token = chu_goi_y("google_token_limit_hint", the_gui)
-        lay_gui.addWidget(self.goi_y_token)
-        root.addWidget(the_gui)
+        for h in (self.store_row, self.delete_remote_row, *self.number_rows):
+            request_layout.addWidget(h)
+        self.token_hint = hint_label("google_token_limit_hint", request_card)
+        request_layout.addWidget(self.token_hint)
+        root.addWidget(request_card)
 
         root.addStretch(1)
-        self.nut_luu = PrimaryPushButton(FluentIcon.SAVE, tr("common_save"), khung)
-        self.nut_luu.clicked.connect(self._luu)
-        root.addWidget(self.nut_luu)
+        self.btn_save = PrimaryPushButton(FluentIcon.SAVE, tr("common_save"), frame)
+        self.btn_save.clicked.connect(self._save)
+        root.addWidget(self.btn_save)
 
-        bo_dich.doi_ngon_ngu.connect(self._doi_ngon_ngu)
-        su_kien.cau_hinh_doi.connect(self._cau_hinh_doi)
-        su_kien.han_muc_doi.connect(self._han_muc_doi)
-        self._nap_du_lieu()
+        translator.retranslate.connect(self._retranslate)
+        events.config_changed.connect(self._on_config_changed)
+        events.quota_changed.connect(self._on_quota_changed)
+        self._load_data()
 
-    def _cau_hinh_doi(self, nguon: str):
-        if nguon == TEN_TRANG:
+    def _on_config_changed(self, source: str):
+        if source == PAGE_NAME:
             return
         if self.isVisible():
-            self._nap_du_lieu()
+            self._load_data()
         else:
-            self._cho_nap = True
+            self._reload_pending = True
 
-    def _han_muc_doi(self):
+    def _on_quota_changed(self):
         """Doi trang thai khoa model: dang an thi de danh, mo trang ra moi lam moi."""
         if self.isVisible():
-            self._lam_moi_khoa()
+            self._refresh_locks()
         else:
-            self._cho_lam_moi = True
+            self._refresh_pending = True
 
     def showEvent(self, e):
         super().showEvent(e)
         # Nap lai ca trang thi da gom ca viec lam moi trang thai khoa.
-        if self._cho_nap:
-            self._cho_nap = self._cho_lam_moi = False
-            self._nap_du_lieu()
-        elif self._cho_lam_moi:
-            self._cho_lam_moi = False
-            self._lam_moi_khoa()
+        if self._reload_pending:
+            self._reload_pending = self._refresh_pending = False
+            self._load_data()
+        elif self._refresh_pending:
+            self._refresh_pending = False
+            self._refresh_locks()
 
     # ------------------------------------------------------------ du lieu
 
-    def _nap_du_lieu(self):
-        self._cap_nhat_trang_thai_key()
+    def _load_data(self):
+        self._update_key_status()
         try:
-            ch = chh.doc_cau_hinh(CONFIG_PATH)
+            cfg = config.load_config(CONFIG_PATH)
         except Exception as e:
             InfoBar.error(tr("google_title"), str(e), parent=self, position=InfoBarPosition.TOP)
             return
-        self._ch = ch
-        self._dien_model(ch.model)
-        self.o_che_do.setCurrentIndex(chh.CAC_CHE_DO_GO_CHU.index(ch.che_do_go_chu))
-        self.o_ngon_ngu.setText(", ".join(ch.ngon_ngu))
-        self.o_tu_vung.setText(", ".join(ch.tu_vung))
+        self._cfg = cfg
+        self._fill_models(cfg.model)
+        self.mode_combo.setCurrentIndex(config.TRANSCRIBE_MODES.index(cfg.transcribe_mode))
+        self.languages_edit.setText(", ".join(cfg.languages))
+        self.vocabulary_edit.setText(", ".join(cfg.vocabulary))
         try:
-            self.o_prompt.setPlainText(ch.doc_prompt())
+            self.prompt_edit.setPlainText(cfg.read_prompt())
         except OSError:
-            self.o_prompt.setPlainText("")
-        self.hang_luu_server.switch.setChecked(ch.luu_tren_server)
-        self.hang_xoa_file.switch.setChecked(ch.xoa_file_tren_server)
-        self.o_timeout.setValue(ch.timeout_giay)
-        self.o_so_lan.setValue(ch.so_lan_thu_moi_doan)
-        self.o_token_phut.setValue(ch.gioi_han_token_moi_phut)
-        self.hang_tu_doi.switch.setChecked(ch.tu_doi_model)
-        self.o_du_phong.setText(", ".join(ch.model_du_phong))
-        self.o_so_lan_doi.setValue(ch.so_lan_thu_truoc_khi_doi)
-        self.o_phut_khoa.setValue(int(round(ch.phut_khoa_khi_qua_tai)))
-        self.hang_quay_lai.switch.setChecked(ch.quay_lai_model_chinh)
-        self.o_doi_khi_cho.setValue(ch.doi_khi_cho_qua_giay)
-        self.o_cho_toi_da.setValue(int(round(ch.cho_toi_da_khi_het_model_phut)))
-        self.hang_khoa_truoc.switch.setChecked(ch.khoa_truoc_khi_cham_han_muc)
-        self._bat_tat_doi_model(ch.tu_doi_model)
-        self._cap_nhat_theo_model(ch.model)
+            self.prompt_edit.setPlainText("")
+        self.store_row.switch.setChecked(cfg.store_on_server)
+        self.delete_remote_row.switch.setChecked(cfg.delete_remote_file)
+        self.timeout_spin.setValue(cfg.timeout_seconds)
+        self.attempts_spin.setValue(cfg.chunk_retries)
+        self.token_limit_spin.setValue(cfg.token_rate_limit)
+        self.auto_switch_row.switch.setChecked(cfg.auto_switch_model)
+        self.fallback_edit.setText(", ".join(cfg.fallback_models))
+        self.retries_spin.setValue(cfg.retries_before_switch)
+        self.overload_lock_spin.setValue(int(round(cfg.overload_lock_minutes)))
+        self.return_row.switch.setChecked(cfg.return_to_main_model)
+        self.switch_wait_spin.setValue(cfg.switch_wait_threshold_sec)
+        self.max_wait_spin.setValue(int(round(cfg.max_all_locked_wait_min)))
+        self.proactive_row.switch.setChecked(cfg.proactive_daily_lock)
+        self._toggle_auto_switch(cfg.auto_switch_model)
+        self._on_model_text_changed(cfg.model)
 
-    def _dien_model(self, chon: str):
-        model_ui.dien_combo_model(self.o_model, model_ui.cac_model_biet(self._ch, self._model_tu_key), chon,
-                                  sua_duoc=True)
+    def _fill_models(self, selected: str):
+        model_ui.fill_model_combo(self.model_combo, model_ui.known_models(self._cfg, self._models_from_key), selected,
+                                  editable=True)
 
-    def _cau_hinh_tren_man_hinh(self) -> chh.CauHinh:
+    def _config_on_screen(self) -> config.Config:
         return dataclasses.replace(
-            self._ch,
-            model=self.o_model.currentText().strip() or self._ch.model,
-            tu_doi_model=self.hang_tu_doi.switch.isChecked(),
-            model_du_phong=chh._danh_sach(self.o_du_phong.text()),
+            self._cfg,
+            model=self.model_combo.currentText().strip() or self._cfg.model,
+            auto_switch_model=self.auto_switch_row.switch.isChecked(),
+            fallback_models=config._split_list(self.fallback_edit.text()),
         )
 
-    def _lam_moi_khoa(self):
+    def _refresh_locks(self):
         # Dang go ten model thi khong dien lai combo (con tro se nhay), chi cap nhat dong ghi chu.
-        if not self.o_model.hasFocus():
-            self._dien_model(self.o_model.currentText().strip())
-        self._cap_nhat_theo_model(self.o_model.currentText())
+        if not self.model_combo.hasFocus():
+            self._fill_models(self.model_combo.currentText().strip())
+        self._on_model_text_changed(self.model_combo.currentText())
 
-    def _cap_nhat_theo_model(self, model: str):
+    def _on_model_text_changed(self, model: str):
         model = (model or "").strip()
-        self.hang_che_do.setEnabled(chh.la_model_go_chu(model))
-        khoa = model_ui.mo_ta_khoa(model) if model else None
-        self.nhan_khoa_model.setText(tr("google_model_locked_note", khoa) if khoa else "")
-        self.nhan_khoa_model.setVisible(bool(khoa))
-        self.goi_y_rang_buoc.setText(model_ui.goi_y_rang_buoc(model))
-        self._cap_nhat_chuoi()
+        self.mode_row.setEnabled(config.is_transcribe_model(model))
+        locked = model_ui.describe_lock(model) if model else None
+        self.model_lock_label.setText(tr("google_model_locked_note", locked) if locked else "")
+        self.model_lock_label.setVisible(bool(locked))
+        self.constraint_hint.setText(model_ui.constraint_hint(model))
+        self._update_chain()
 
-    def _cap_nhat_chuoi(self):
-        ch = self._cau_hinh_tren_man_hinh()
-        chuoi = ch.chuoi_model()
-        phan = []
-        for m in chuoi:
-            khoa = model_ui.mo_ta_khoa(m)
-            phan.append(f"{m} ({khoa})" if khoa else m)
-        chu = tr("google_fallback_chain", "  →  ".join(phan))
-        bo_qua = [m for m in ch.model_du_phong if m not in chuoi and m != ch.model]
-        if ch.tu_doi_model and bo_qua:
-            chu += "\n" + tr("google_fallback_skipped", ", ".join(bo_qua))
-        self.nhan_chuoi.setText(chu)
+    def _update_chain(self):
+        cfg = self._config_on_screen()
+        chain = cfg.model_chain()
+        parts = []
+        for m in chain:
+            locked = model_ui.describe_lock(m)
+            parts.append(f"{m} ({locked})" if locked else m)
+        text = tr("google_fallback_chain", "  →  ".join(parts))
+        skip = [m for m in cfg.fallback_models if m not in chain and m != cfg.model]
+        if cfg.auto_switch_model and skip:
+            text += "\n" + tr("google_fallback_skipped", ", ".join(skip))
+        self.chain_label.setText(text)
 
-    def _bat_tat_doi_model(self, bat: bool):
-        for h in (self.hang_du_phong, self.hang_so_lan_doi, self.hang_phut_khoa, self.hang_quay_lai,
-                  self.hang_doi_khi_cho):
-            h.setEnabled(bat)
-        self._cap_nhat_chuoi()
+    def _toggle_auto_switch(self, enabled: bool):
+        for h in (self.fallback_row, self.retries_row, self.overload_lock_row, self.return_row,
+                  self.switch_wait_row):
+            h.setEnabled(enabled)
+        self._update_chain()
 
-    def _cap_nhat_trang_thai_key(self):
-        key, nguon = ga.nguon_api_key()
+    def _update_key_status(self):
+        key, source = ga.api_key_source()
         if not key:
-            self.nhan_trang_thai_key.setText(tr("google_key_status_none"))
-        elif nguon == ga.duong_dan_file_api_key():
-            self.nhan_trang_thai_key.setText(tr("google_key_status_file", ga.che_api_key(key)))
-        elif nguon == ga.duong_dan_key_google_ai_transcribe():
-            self.nhan_trang_thai_key.setText(tr("google_key_status_gait", ga.che_api_key(key)))
+            self.key_status_label.setText(tr("google_key_status_none"))
+        elif source == ga.api_key_file_path():
+            self.key_status_label.setText(tr("google_key_status_file", ga.mask_api_key(key)))
+        elif source == ga.google_ai_transcribe_key_path():
+            self.key_status_label.setText(tr("google_key_status_gait", ga.mask_api_key(key)))
         else:
-            self.nhan_trang_thai_key.setText(tr("google_key_status_env", ga.che_api_key(key), nguon))
-        self.nut_xoa_key.setEnabled(nguon == ga.duong_dan_file_api_key())
+            self.key_status_label.setText(tr("google_key_status_env", ga.mask_api_key(key), source))
+        self.btn_delete_key.setEnabled(source == ga.api_key_file_path())
 
-    def _luu_key(self):
-        key = self.o_key.text().strip()
+    def _save_key(self):
+        key = self.key_edit.text().strip()
         if not key:
             return
         try:
-            ga.luu_api_key(key)
+            ga.save_api_key(key)
         except OSError as e:
             InfoBar.error(tr("google_title"), str(e), parent=self, position=InfoBarPosition.TOP)
             return
-        self.o_key.clear()
-        self._cap_nhat_trang_thai_key()
+        self.key_edit.clear()
+        self._update_key_status()
         InfoBar.success(tr("google_title"), tr("google_key_saved"), parent=self,
                         position=InfoBarPosition.TOP)
 
-    def _xoa_key(self):
-        ga.luu_api_key("")
-        self._cap_nhat_trang_thai_key()
+    def _delete_key(self):
+        ga.save_api_key("")
+        self._update_key_status()
         InfoBar.success(tr("google_title"), tr("google_key_deleted"), parent=self,
                         position=InfoBarPosition.TOP)
 
-    def _kiem_tra(self):
-        if self.luong_kiem_tra and self.luong_kiem_tra.isRunning():
+    def _check(self):
+        if self.check_thread and self.check_thread.isRunning():
             return
         # Uu tien key dang go tren man hinh, chua can bam Luu.
-        key = self.o_key.text().strip() or ga.lay_api_key()
+        key = self.key_edit.text().strip() or ga.get_api_key()
         if not key:
-            self.nhan_trang_thai_key.setText(tr("google_key_status_none"))
+            self.key_status_label.setText(tr("google_key_status_none"))
             return
-        self.nut_kiem_tra.setEnabled(False)
-        self.vong_cho.setVisible(True)
-        self.nhan_trang_thai_key.setText(tr("google_checking"))
-        self.luong_kiem_tra = LuongKiemTraKetNoi(key, self)
-        self.luong_kiem_tra.xong.connect(self._kiem_tra_xong)
-        self.luong_kiem_tra.start()
+        self.btn_check.setEnabled(False)
+        self.spinner.setVisible(True)
+        self.key_status_label.setText(tr("google_checking"))
+        self.check_thread = CheckConnectionThread(key, self)
+        self.check_thread.done.connect(self._on_check_done)
+        self.check_thread.start()
 
-    def _kiem_tra_xong(self, ok: bool, loi: str, model: list):
-        self.nut_kiem_tra.setEnabled(True)
-        self.vong_cho.setVisible(False)
+    def _on_check_done(self, ok: bool, err: str, model: list):
+        self.btn_check.setEnabled(True)
+        self.spinner.setVisible(False)
         if not ok:
-            self.nhan_trang_thai_key.setText(f"{tr('google_check_fail')}: {loi}")
-            InfoBar.error(tr("google_check_fail"), loi, parent=self,
+            self.key_status_label.setText(f"{tr('google_check_fail')}: {err}")
+            InfoBar.error(tr("google_check_fail"), err, parent=self,
                           position=InfoBarPosition.TOP, duration=8000)
             return
 
-        dang_chon = self.o_model.currentText().strip()
-        self._model_tu_key = sorted(m for m in model if m.startswith("gemini"))
-        self._dien_model(dang_chon)
+        current_text = self.model_combo.currentText().strip()
+        self._models_from_key = sorted(m for m in model if m.startswith("gemini"))
+        self._fill_models(current_text)
 
-        if dang_chon and dang_chon not in model:
-            thong_bao = tr("google_check_model_missing", dang_chon)
-            InfoBar.warning(tr("google_title"), thong_bao, parent=self,
+        if current_text and current_text not in model:
+            message = tr("google_check_model_missing", current_text)
+            InfoBar.warning(tr("google_title"), message, parent=self,
                             position=InfoBarPosition.TOP, duration=8000)
         else:
-            thong_bao = tr("google_check_ok", len(model))
-            InfoBar.success(tr("google_title"), thong_bao, parent=self, position=InfoBarPosition.TOP)
-        self.nhan_trang_thai_key.setText(thong_bao)
+            message = tr("google_check_ok", len(model))
+            InfoBar.success(tr("google_title"), message, parent=self, position=InfoBarPosition.TOP)
+        self.key_status_label.setText(message)
 
-    def _prompt_mac_dinh(self):
+    def _reload_prompt(self):
         try:
             with open(os.path.join(APP_DIR, "prompt.txt"), "r", encoding="utf-8") as f:
-                self.o_prompt.setPlainText(f.read().strip())
+                self.prompt_edit.setPlainText(f.read().strip())
         except OSError as e:
             InfoBar.error(tr("google_title"), str(e), parent=self, position=InfoBarPosition.TOP)
 
-    def _luu(self):
-        model = self.o_model.currentText().strip()
+    def _save(self):
+        model = self.model_combo.currentText().strip()
         if not model:
             return
-        khoa = model_ui.mo_ta_khoa(model)
-        if khoa and model != self._ch.model:
-            InfoBar.error(tr("google_title"), tr("google_model_locked", model, khoa), parent=self,
+        locked = model_ui.describe_lock(model)
+        if locked and model != self._cfg.model:
+            InfoBar.error(tr("google_title"), tr("google_model_locked", model, locked), parent=self,
                           position=InfoBarPosition.TOP, duration=8000)
             return
-        gia_tri = {
+        value = {
             ("GOOGLE_AI", "model"): model,
-            ("GOOGLE_AI", "che_do_go_chu"): chh.CAC_CHE_DO_GO_CHU[self.o_che_do.currentIndex()],
-            ("GOOGLE_AI", "ngon_ngu"): self.o_ngon_ngu.text().strip(),
-            ("GOOGLE_AI", "tu_vung"): self.o_tu_vung.text().strip(),
-            ("GOOGLE_AI", "luu_tren_server"): bool_txt(self.hang_luu_server.switch.isChecked()),
-            ("GOOGLE_AI", "xoa_file_tren_server"): bool_txt(self.hang_xoa_file.switch.isChecked()),
-            ("GOOGLE_AI", "timeout_giay"): self.o_timeout.value(),
-            ("GOOGLE_AI", "so_lan_thu_moi_doan"): self.o_so_lan.value(),
-            ("GOOGLE_AI", "gioi_han_token_moi_phut"): self.o_token_phut.value(),
-            ("DOI_MODEL", "bat"): bool_txt(self.hang_tu_doi.switch.isChecked()),
-            ("DOI_MODEL", "model_du_phong"): ", ".join(chh._danh_sach(self.o_du_phong.text())),
-            ("DOI_MODEL", "so_lan_thu_truoc_khi_doi"): self.o_so_lan_doi.value(),
-            ("DOI_MODEL", "phut_khoa_khi_qua_tai"): self.o_phut_khoa.value(),
-            ("DOI_MODEL", "quay_lai_model_chinh"): bool_txt(self.hang_quay_lai.switch.isChecked()),
-            ("DOI_MODEL", "doi_khi_cho_qua_giay"): self.o_doi_khi_cho.value(),
-            ("DOI_MODEL", "cho_toi_da_khi_het_model_phut"): self.o_cho_toi_da.value(),
-            ("DOI_MODEL", "khoa_truoc_khi_cham_han_muc"): bool_txt(self.hang_khoa_truoc.switch.isChecked()),
+            ("GOOGLE_AI", "transcribe_mode"): config.TRANSCRIBE_MODES[self.mode_combo.currentIndex()],
+            ("GOOGLE_AI", "languages"): self.languages_edit.text().strip(),
+            ("GOOGLE_AI", "vocabulary"): self.vocabulary_edit.text().strip(),
+            ("GOOGLE_AI", "store_on_server"): bool_txt(self.store_row.switch.isChecked()),
+            ("GOOGLE_AI", "delete_remote_file"): bool_txt(self.delete_remote_row.switch.isChecked()),
+            ("GOOGLE_AI", "timeout_seconds"): self.timeout_spin.value(),
+            ("GOOGLE_AI", "chunk_retries"): self.attempts_spin.value(),
+            ("GOOGLE_AI", "token_rate_limit"): self.token_limit_spin.value(),
+            ("FALLBACK", "enabled"): bool_txt(self.auto_switch_row.switch.isChecked()),
+            ("FALLBACK", "models"): ", ".join(config._split_list(self.fallback_edit.text())),
+            ("FALLBACK", "retries_before_switch"): self.retries_spin.value(),
+            ("FALLBACK", "overload_lock_minutes"): self.overload_lock_spin.value(),
+            ("FALLBACK", "return_to_main_model"): bool_txt(self.return_row.switch.isChecked()),
+            ("FALLBACK", "switch_wait_threshold_sec"): self.switch_wait_spin.value(),
+            ("FALLBACK", "max_all_locked_wait_min"): self.max_wait_spin.value(),
+            ("FALLBACK", "proactive_daily_lock"): bool_txt(self.proactive_row.switch.isChecked()),
         }
         # Model khong di duoc voi cach nhan dien dang bat thi doi cach, khong de config o trang thai hong.
-        cach_cu = self._ch.nn_cach
-        cach_moi = chh.cach_thay_the(model, cach_cu)
-        if cach_moi != cach_cu:
-            gia_tri[("NGUOI_NOI", "cach_nhan_dien")] = cach_moi
+        old_method = self._cfg.diarization_method
+        new_method = config.closest_alternative_method(model, old_method)
+        if new_method != old_method:
+            value[("SPEAKERS", "method")] = new_method
         try:
-            cio.dat_nhieu_gia_tri(gia_tri, CONFIG_PATH)
-            ch = chh.doc_cau_hinh(CONFIG_PATH)
-            p = tuyet_doi(ch.file_prompt)
+            cio.set_values(value, CONFIG_PATH)
+            cfg = config.load_config(CONFIG_PATH)
+            p = to_abs_path(cfg.prompt_file)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(p, "w", encoding="utf-8") as f:
-                f.write(self.o_prompt.toPlainText().strip() + "\n")
+                f.write(self.prompt_edit.toPlainText().strip() + "\n")
         except Exception as e:
             InfoBar.error(tr("google_title"), str(e), parent=self, position=InfoBarPosition.TOP)
             return
-        self._ch = ch
-        su_kien.cau_hinh_doi.emit(TEN_TRANG)
-        self._cap_nhat_theo_model(model)
-        if cach_moi != cach_cu and ch.nn_bat:
-            InfoBar.warning(tr("google_title"), tr("rb_auto_switched", model, model_ui.ten_cach(cach_cu),
-                                                   model_ui.ten_cach(cach_moi)),
+        self._cfg = cfg
+        events.config_changed.emit(PAGE_NAME)
+        self._on_model_text_changed(model)
+        if new_method != old_method and cfg.diarization_enabled:
+            InfoBar.warning(tr("google_title"), tr("rb_auto_switched", model, model_ui.mode_name(old_method),
+                                                   model_ui.mode_name(new_method)),
                             parent=self, position=InfoBarPosition.TOP, duration=10000)
         else:
             InfoBar.success(tr("google_title"), tr("common_saved"), parent=self, position=InfoBarPosition.TOP)
 
-    def _doi_ngon_ngu(self, _ma):
-        self.tieu_de.setText(tr("google_title"))
-        self.nhan_key.setText(tr("google_key_section"))
-        self.goi_y_key.setText(tr("google_key_hint", ga.duong_dan_file_api_key()))
-        self.o_key.setPlaceholderText(tr("google_key_placeholder"))
-        self.nut_luu_key.setText(tr("google_btn_save_key"))
-        self.nut_xoa_key.setText(tr("google_btn_delete_key"))
-        self.nut_kiem_tra.setText(tr("google_btn_check"))
+    def _retranslate(self, _lang):
+        self.title.setText(tr("google_title"))
+        self.label_key.setText(tr("google_key_section"))
+        self.hint_key.setText(tr("google_key_hint", ga.api_key_file_path()))
+        self.key_edit.setPlaceholderText(tr("google_key_placeholder"))
+        self.btn_save_key.setText(tr("google_btn_save_key"))
+        self.btn_delete_key.setText(tr("google_btn_delete_key"))
+        self.btn_check.setText(tr("google_btn_check"))
         self.link_key.setText(tr("google_link_get_key"))
-        self._cap_nhat_trang_thai_key()
-        self.nhan_model.setText(tr("google_model_section"))
-        chi_so = self.o_che_do.currentIndex()
-        self.o_che_do.clear()
-        self.o_che_do.addItems([tr("google_mode_smart"), tr("google_mode_verbatim")])
-        self.o_che_do.setCurrentIndex(max(0, chi_so))
-        self.goi_y_model.setText(tr("google_model_hint"))
-        self.the_doi.doi_ngon_ngu()
-        self.nhan_prompt.setText(tr("google_prompt_section"))
-        self.nut_prompt_mac_dinh.setText(tr("common_restore_default"))
-        self.nhan_gui.setText(tr("google_request_section"))
-        self.goi_y_token.setText(tr("google_token_limit_hint"))
-        self.nut_luu.setText(tr("common_save"))
-        self._lam_moi_khoa()
-        for h in (self.hang_model, self.hang_che_do, self.hang_ngon_ngu, self.hang_tu_vung,
-                  self.hang_luu_server, self.hang_xoa_file, *self.hang_so):
-            h.doi_ngon_ngu()
+        self._update_key_status()
+        self.model_label.setText(tr("google_model_section"))
+        index = self.mode_combo.currentIndex()
+        self.mode_combo.clear()
+        self.mode_combo.addItems([tr("google_mode_smart"), tr("google_mode_verbatim")])
+        self.mode_combo.setCurrentIndex(max(0, index))
+        self.model_hint.setText(tr("google_model_hint"))
+        self.fallback_card.retranslate()
+        self.prompt_label.setText(tr("google_prompt_section"))
+        self.btn_reload_prompt.setText(tr("common_restore_default"))
+        self.request_label.setText(tr("google_request_section"))
+        self.token_hint.setText(tr("google_token_limit_hint"))
+        self.btn_save.setText(tr("common_save"))
+        self._refresh_locks()
+        for h in (self.model_row, self.mode_row, self.languages_row, self.vocabulary_row,
+                  self.store_row, self.delete_remote_row, *self.number_rows):
+            h.retranslate()

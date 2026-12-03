@@ -28,55 +28,55 @@ from qfluentwidgets import (  # noqa: E402
     FluentIcon, FluentWindow, InfoBar, InfoBarPosition, MessageBox, NavigationItemPosition, PushButton,
 )
 
-import cau_hinh as chh  # noqa: E402
-import chuyen_doi as cd  # noqa: E402
+import config  # noqa: E402
+import transcribe  # noqa: E402
 import google_ai as ga  # noqa: E402
-import han_muc  # noqa: E402
+import quota  # noqa: E402
 import win_taskbar  # noqa: E402
-from i18n import bo_dich, dat_ngon_ngu, tr  # noqa: E402
+from i18n import translator, set_language, tr  # noqa: E402
 from log_bridge import QtLogHandler  # noqa: E402
-from paths import APP_DIR, CONFIG_PATH, DATA_DIR, ICON_PATH, PHIEN_BAN, dam_bao_du_lieu  # noqa: E402
-from su_kien import doc_trang_thai, ghi_trang_thai, su_kien  # noqa: E402
+from paths import APP_DIR, CONFIG_PATH, DATA_DIR, ICON_PATH, VERSION, ensure_data_dir  # noqa: E402
+from events import read_ui_state, write_ui_state, events  # noqa: E402
 
-from pages.audio import TrangAmThanh  # noqa: E402
-from pages.chuyen_doi import TrangChuyenDoi  # noqa: E402
-from pages.google_ai import TrangGoogleAI  # noqa: E402
-from pages.han_muc import TrangHanMuc  # noqa: E402
-from pages.logs import TrangNhatKy  # noqa: E402
-from pages.nguoi_noi import TrangNguoiNoi  # noqa: E402
-from pages.settings import TrangCaiDat, ap_dung_giao_dien  # noqa: E402
+from pages.audio import AudioPage  # noqa: E402
+from pages.transcribe import TranscribePage  # noqa: E402
+from pages.google_ai import GoogleAIPage  # noqa: E402
+from pages.quota import QuotaPage  # noqa: E402
+from pages.logs import LogsPage  # noqa: E402
+from pages.speaker import SpeakerPage  # noqa: E402
+from pages.settings import SettingsPage, apply_appearance  # noqa: E402
 
-KHOA_INSTANCE_DUY_NHAT = "Guzz_SingleInstance_v1"
+SINGLE_INSTANCE_KEY = "Guzz_SingleInstance_v1"
 
 # Nhip hoi so theo doi han muc. Dang chuyen doi thi hoi tung giay (khoa model / doi
 # model phai hien gan nhu tuc thi); luc ranh thi khong co gi doi ngoai khoa tu het han,
 # cham vai giay khong ai thay. Thu nho cua so thi thoi han khong hoi nua.
-MS_HOI_HAN_MUC_CHAY = 1000
-MS_HOI_HAN_MUC_RANH = 5000
+QUOTA_POLL_MS_BUSY = 1000
+QUOTA_POLL_MS_IDLE = 5000
 
 
-def _doc_cau_hinh_an_toan() -> chh.CauHinh:
+def _load_config_safe() -> config.Config:
     try:
-        return chh.doc_cau_hinh(CONFIG_PATH)
+        return config.load_config(CONFIG_PATH)
     except Exception:
-        return chh.CauHinh()
+        return config.Config()
 
 
-def _gui_cho_ban_dang_chay(cac_file: list[str]) -> bool:
+def _send_to_running_instance(files: list[str]) -> bool:
     """Tra ve True neu da co mot ban dang chay (va da gui danh sach file cho no)."""
     socket = QLocalSocket()
-    socket.connectToServer(KHOA_INSTANCE_DUY_NHAT)
+    socket.connectToServer(SINGLE_INSTANCE_KEY)
     if not socket.waitForConnected(300):
         return False
-    socket.write(("\n".join(cac_file) or "\n").encode("utf-8"))
+    socket.write(("\n".join(files) or "\n").encode("utf-8"))
     socket.flush()
     socket.waitForBytesWritten(1000)
     socket.disconnectFromServer()
     return True
 
 
-class CuaSoChinh(FluentWindow):
-    def __init__(self, ch: chh.CauHinh):
+class MainWindow(FluentWindow):
+    def __init__(self, cfg: config.Config):
         super().__init__()
         self.setWindowIcon(QIcon(ICON_PATH))
         self.resize(1120, 800)
@@ -84,143 +84,143 @@ class CuaSoChinh(FluentWindow):
         self.tray: QSystemTrayIcon | None = None
 
         self.log_handler = QtLogHandler()
-        self._cai_dat_log(ch)
+        self._setup_logging(cfg)
 
-        self.trang_chuyen_doi = TrangChuyenDoi(self.log_handler, self)
-        self.trang_am_thanh = TrangAmThanh(self)
-        self.trang_google = TrangGoogleAI(self)
-        self.trang_nguoi_noi = TrangNguoiNoi(self)
-        self.trang_han_muc = TrangHanMuc(self)
-        self.trang_nhat_ky = TrangNhatKy(self.log_handler, self)
-        self.trang_cai_dat = TrangCaiDat(self)
+        self.transcribe_page = TranscribePage(self.log_handler, self)
+        self.audio_page = AudioPage(self)
+        self.google_page = GoogleAIPage(self)
+        self.speaker_page = SpeakerPage(self)
+        self.quota_page = QuotaPage(self)
+        self.logs_page = LogsPage(self.log_handler, self)
+        self.settings_page = SettingsPage(self)
 
-        self._cac_trang = [
-            (self.trang_chuyen_doi, FluentIcon.MICROPHONE, "nav_convert", NavigationItemPosition.TOP),
-            (self.trang_am_thanh, FluentIcon.MUSIC, "nav_audio", NavigationItemPosition.TOP),
-            (self.trang_google, FluentIcon.ROBOT, "nav_google", NavigationItemPosition.TOP),
-            (self.trang_nguoi_noi, FluentIcon.PEOPLE, "nav_speakers", NavigationItemPosition.TOP),
-            (self.trang_han_muc, FluentIcon.SPEED_MEDIUM, "nav_usage", NavigationItemPosition.TOP),
-            (self.trang_nhat_ky, FluentIcon.HISTORY, "nav_logs", NavigationItemPosition.TOP),
-            (self.trang_cai_dat, FluentIcon.SETTING, "nav_settings", NavigationItemPosition.BOTTOM),
+        self._pages = [
+            (self.transcribe_page, FluentIcon.MICROPHONE, "nav_convert", NavigationItemPosition.TOP),
+            (self.audio_page, FluentIcon.MUSIC, "nav_audio", NavigationItemPosition.TOP),
+            (self.google_page, FluentIcon.ROBOT, "nav_google", NavigationItemPosition.TOP),
+            (self.speaker_page, FluentIcon.PEOPLE, "nav_speakers", NavigationItemPosition.TOP),
+            (self.quota_page, FluentIcon.SPEED_MEDIUM, "nav_usage", NavigationItemPosition.TOP),
+            (self.logs_page, FluentIcon.HISTORY, "nav_logs", NavigationItemPosition.TOP),
+            (self.settings_page, FluentIcon.SETTING, "nav_settings", NavigationItemPosition.BOTTOM),
         ]
-        for trang, icon, key, vi_tri in self._cac_trang:
-            self.addSubInterface(trang, icon, tr(key), vi_tri)
-        self._ten_trang = {"google": self.trang_google, "nguoi_noi": self.trang_nguoi_noi,
-                           "am_thanh": self.trang_am_thanh, "cai_dat": self.trang_cai_dat,
-                           "han_muc": self.trang_han_muc, "nhat_ky": self.trang_nhat_ky}
+        for page, icon, key, pos in self._pages:
+            self.addSubInterface(page, icon, tr(key), pos)
+        self._pages_by_name = {"google": self.google_page, "speakers": self.speaker_page,
+                               "audio": self.audio_page, "settings": self.settings_page,
+                               "quota": self.quota_page, "logs": self.logs_page}
 
         self.setWindowTitle(tr("app_title"))
-        self.setMicaEffectEnabled(ch.mica)
+        self.setMicaEffectEnabled(cfg.mica)
         # Phai dat truoc show() thi nut taskbar moi lay dung icon. Xem win_taskbar.
-        win_taskbar.dat_app_id_cua_so(int(self.winId()))
-        if ch.nho_cua_so:
-            self._lay_lai_vi_tri()
+        win_taskbar.set_window_app_id(int(self.winId()))
+        if cfg.remember_window_size:
+            self._restore_geometry()
 
-        self.trang_chuyen_doi.het_hang_doi.connect(self._thong_bao_xong)
-        for trang in (self.trang_chuyen_doi, self.trang_nguoi_noi, self.trang_han_muc):
-            trang.can_mo_trang.connect(lambda ten: self.switchTo(self._ten_trang[ten]))
-        self.trang_cai_dat.can_khoi_dong_lai.connect(self._khoi_dong_lai)
-        self.trang_cai_dat.doi_mica.connect(self.setMicaEffectEnabled)
-        bo_dich.doi_ngon_ngu.connect(self._doi_ngon_ngu)
-        self._tao_local_server()
-        QTimer.singleShot(800, self._nhac_api_key)
+        self.transcribe_page.queue_finished.connect(self._notify_done)
+        for page in (self.transcribe_page, self.speaker_page, self.quota_page):
+            page.open_page_requested.connect(lambda name: self.switchTo(self._pages_by_name[name]))
+        self.settings_page.restart_requested.connect(self._restart)
+        self.settings_page.mica_toggled.connect(self.setMicaEffectEnabled)
+        translator.retranslate.connect(self._retranslate)
+        self._create_local_server()
+        QTimer.singleShot(800, self._remind_api_key)
 
         # Luong chuyen doi khoa / mo khoa model, hoac khoa tu het han: bao cac trang ve lai o chon model.
-        self._dau_hieu_han_muc = han_muc.so_theo_doi().dau_hieu()
-        self.dong_ho_han_muc = QTimer(self)
-        self.dong_ho_han_muc.setInterval(MS_HOI_HAN_MUC_RANH)
-        self.dong_ho_han_muc.timeout.connect(self._kiem_tra_han_muc)
-        self.dong_ho_han_muc.start()
+        self._quota_revision = quota.tracker().revision()
+        self.quota_timer = QTimer(self)
+        self.quota_timer.setInterval(QUOTA_POLL_MS_IDLE)
+        self.quota_timer.timeout.connect(self._check_quota)
+        self.quota_timer.start()
 
-    def _kiem_tra_han_muc(self):
-        nhip = MS_HOI_HAN_MUC_CHAY if self.trang_chuyen_doi.dang_chay() else MS_HOI_HAN_MUC_RANH
-        if self.dong_ho_han_muc.interval() != nhip:
-            self.dong_ho_han_muc.setInterval(nhip)
-        dau_hieu = han_muc.so_theo_doi().dau_hieu()
-        if dau_hieu != self._dau_hieu_han_muc:
-            self._dau_hieu_han_muc = dau_hieu
-            su_kien.han_muc_doi.emit()
+    def _check_quota(self):
+        interval = QUOTA_POLL_MS_BUSY if self.transcribe_page.is_running() else QUOTA_POLL_MS_IDLE
+        if self.quota_timer.interval() != interval:
+            self.quota_timer.setInterval(interval)
+        revision = quota.tracker().revision()
+        if revision != self._quota_revision:
+            self._quota_revision = revision
+            events.quota_changed.emit()
 
-    def _cai_dat_log(self, ch: chh.CauHinh):
+    def _setup_logging(self, cfg: config.Config):
         try:
-            cd.cai_dat_log(ch)
+            transcribe.setup_logging(cfg)
         except Exception as e:
             print(f"Khong cai duoc nhat ky: {e}", file=sys.stderr)
-        cd.log.addHandler(self.log_handler)
-        if not cd.log.level:
-            cd.log.setLevel(logging.INFO)
-        cd.log.info("=" * 70)
-        cd.log.info("Guzz %s khoi dong. Du lieu: %s", PHIEN_BAN, DATA_DIR)
+        transcribe.log.addHandler(self.log_handler)
+        if not transcribe.log.level:
+            transcribe.log.setLevel(logging.INFO)
+        transcribe.log.info("=" * 70)
+        transcribe.log.info("Guzz %s khoi dong. Du lieu: %s", VERSION, DATA_DIR)
 
     # ------------------------------------------------------------ cua so
 
-    def _lay_lai_vi_tri(self):
-        tt = doc_trang_thai().get("cua_so")
-        if not isinstance(tt, dict):
+    def _restore_geometry(self):
+        saved = read_ui_state().get("window")
+        if not isinstance(saved, dict):
             return
-        man_hinh = QApplication.primaryScreen().availableVirtualGeometry()
-        x, y, w, h = (int(tt.get(k, 0)) for k in ("x", "y", "w", "h"))
+        screen = QApplication.primaryScreen().availableVirtualGeometry()
+        x, y, w, h = (int(saved.get(k, 0)) for k in ("x", "y", "w", "h"))
         # Man hinh phu da rut ra thi khong dat cua so ra ngoai vung nhin thay.
-        if w >= 900 and h >= 620 and man_hinh.intersects(QRect(x, y, w, h).adjusted(40, 40, -40, -40)):
+        if w >= 900 and h >= 620 and screen.intersects(QRect(x, y, w, h).adjusted(40, 40, -40, -40)):
             self.setGeometry(x, y, w, h)
-        if tt.get("phong_to"):
+        if saved.get("maximized"):
             self.showMaximized()
 
-    def _luu_vi_tri(self):
+    def _save_geometry(self):
         g = self.normalGeometry() if self.isMaximized() else self.geometry()
-        ghi_trang_thai(cua_so={"x": g.x(), "y": g.y(), "w": g.width(), "h": g.height(),
-                               "phong_to": self.isMaximized()})
+        write_ui_state(window={"x": g.x(), "y": g.y(), "w": g.width(), "h": g.height(),
+                               "maximized": self.isMaximized()})
 
-    def them_file(self, cac_file: list[str]):
-        if cac_file:
-            self.switchTo(self.trang_chuyen_doi)
-            self.trang_chuyen_doi.them_file(cac_file)
+    def add_files(self, files: list[str]):
+        if files:
+            self.switchTo(self.transcribe_page)
+            self.transcribe_page.add_files(files)
 
-    def _nhac_api_key(self):
-        if ga.lay_api_key():
+    def _remind_api_key(self):
+        if ga.get_api_key():
             return
-        thanh = InfoBar.warning(tr("app_title"), tr("conv_no_key"), parent=self.trang_chuyen_doi,
-                                position=InfoBarPosition.TOP, duration=10000)
-        nut = PushButton(tr("conv_go_google"))
-        nut.clicked.connect(lambda: self.switchTo(self.trang_google))
-        thanh.addWidget(nut)
+        bar = InfoBar.warning(tr("app_title"), tr("conv_no_key"), parent=self.transcribe_page,
+                              position=InfoBarPosition.TOP, duration=10000)
+        button = PushButton(tr("conv_go_google"))
+        button.clicked.connect(lambda: self.switchTo(self.google_page))
+        bar.addWidget(button)
 
     # ------------------------------------------------------------ mot ban duy nhat
 
-    def _tao_local_server(self):
-        QLocalServer.removeServer(KHOA_INSTANCE_DUY_NHAT)
+    def _create_local_server(self):
+        QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
         self.local_server = QLocalServer(self)
-        self.local_server.listen(KHOA_INSTANCE_DUY_NHAT)
-        self.local_server.newConnection.connect(self._ket_noi_moi)
+        self.local_server.listen(SINGLE_INSTANCE_KEY)
+        self.local_server.newConnection.connect(self._on_new_connection)
 
-    def _ket_noi_moi(self):
+    def _on_new_connection(self):
         socket = self.local_server.nextPendingConnection()
         if not socket:
             return
-        du_lieu = b""
+        data = b""
         if socket.bytesAvailable() > 0 or socket.waitForReadyRead(500):
-            du_lieu = bytes(socket.readAll().data())
+            data = bytes(socket.readAll().data())
             while socket.waitForReadyRead(100):
-                du_lieu += bytes(socket.readAll().data())
+                data += bytes(socket.readAll().data())
         socket.disconnectFromServer()
         self.showNormal()
         self.activateWindow()
         self.raise_()
-        self.them_file([p for p in du_lieu.decode("utf-8", "replace").splitlines() if p.strip()])
+        self.add_files([p for p in data.decode("utf-8", "replace").splitlines() if p.strip()])
 
     # ------------------------------------------------------------ thong bao
 
-    def _thong_bao_xong(self, so_xong: int, so_loi: int, bi_dung: bool):
-        if bi_dung:
+    def _notify_done(self, done_count: int, error_count: int, stopped: bool):
+        if stopped:
             return
-        ch = _doc_cau_hinh_an_toan()
-        if ch.am_bao_khi_xong:
+        cfg = _load_config_safe()
+        if cfg.sound_when_done:
             try:
                 import winsound
-                winsound.MessageBeep(winsound.MB_ICONEXCLAMATION if so_loi else winsound.MB_ICONASTERISK)
+                winsound.MessageBeep(winsound.MB_ICONEXCLAMATION if error_count else winsound.MB_ICONASTERISK)
             except Exception:
                 QApplication.beep()
-        if not ch.thong_bao_khi_xong:
+        if not cfg.notify_when_done:
             return
         QApplication.alert(self, 0)
         if self.isActiveWindow():
@@ -232,8 +232,9 @@ class CuaSoChinh(FluentWindow):
             self.tray.activated.connect(lambda _: (self.showNormal(), self.activateWindow()))
             self.tray.messageClicked.connect(lambda: (self.showNormal(), self.activateWindow()))
         self.tray.show()
-        self.tray.showMessage(tr("app_title"), tr("notify_done", so_xong, so_loi),
-                              QSystemTrayIcon.MessageIcon.Warning if so_loi else QSystemTrayIcon.MessageIcon.Information,
+        self.tray.showMessage(tr("app_title"), tr("notify_done", done_count, error_count),
+                              QSystemTrayIcon.MessageIcon.Warning if error_count
+                              else QSystemTrayIcon.MessageIcon.Information,
                               8000)
 
     def changeEvent(self, e):
@@ -242,87 +243,95 @@ class CuaSoChinh(FluentWindow):
         if getattr(self, "tray", None) is not None and self.isActiveWindow():
             QTimer.singleShot(3000, lambda: self.tray.hide() if self.isActiveWindow() else None)
         # Thu nho xuong thanh tac vu: khong ai nhin thi khoi hoi han muc.
-        dong_ho = getattr(self, "dong_ho_han_muc", None)
-        if dong_ho is not None and e.type() == QEvent.Type.WindowStateChange:
+        timer = getattr(self, "quota_timer", None)
+        if timer is not None and e.type() == QEvent.Type.WindowStateChange:
             if self.isMinimized():
-                dong_ho.stop()
-            elif not dong_ho.isActive():
-                dong_ho.start()
-                self._kiem_tra_han_muc()    # bat kip nhung gi da doi luc thu nho
+                timer.stop()
+            elif not timer.isActive():
+                timer.start()
+                self._check_quota()    # bat kip nhung gi da doi luc thu nho
 
     # ------------------------------------------------------------ thoat
 
     def closeEvent(self, event):
-        if self.trang_chuyen_doi.dang_chay():
-            hop = MessageBox(tr("close_title"), tr("close_body"), self)
-            hop.yesButton.setText(tr("close_yes"))
-            hop.cancelButton.setText(tr("common_cancel"))
-            if not hop.exec():
+        if self.transcribe_page.is_running():
+            valid = MessageBox(tr("close_title"), tr("close_body"), self)
+            valid.yesButton.setText(tr("close_yes"))
+            valid.cancelButton.setText(tr("common_cancel"))
+            if not valid.exec():
                 event.ignore()
                 return
-            self.trang_chuyen_doi.yeu_cau_dung_va_cho(20000)
-        if _doc_cau_hinh_an_toan().nho_cua_so:
-            self._luu_vi_tri()
-        self._don_dep()
+            self.transcribe_page.request_stop_and_wait(20000)
+        if _load_config_safe().remember_window_size:
+            self._save_geometry()
+        self._cleanup()
         event.accept()
         super().closeEvent(event)
 
-    def _don_dep(self):
+    def _cleanup(self):
         try:
             self.local_server.close()
-            QLocalServer.removeServer(KHOA_INSTANCE_DUY_NHAT)
+            QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
         except Exception:
             pass
         if self.tray is not None:
             self.tray.hide()
 
-    def _khoi_dong_lai(self):
-        if self.trang_chuyen_doi.dang_chay():
+    def _restart(self):
+        if self.transcribe_page.is_running():
             InfoBar.warning(tr("app_title"), tr("restart_busy"), parent=self.stackedWidget.currentWidget(),
                             position=InfoBarPosition.TOP)
             return
-        if _doc_cau_hinh_an_toan().nho_cua_so:
-            self._luu_vi_tri()
-        self._don_dep()
+        if _load_config_safe().remember_window_size:
+            self._save_geometry()
+        self._cleanup()
         QProcess.startDetached(sys.executable, [os.path.abspath(__file__)], APP_DIR)
         QApplication.instance().quit()
 
-    def _doi_ngon_ngu(self, _ma):
+    def _retranslate(self, _lang):
         self.setWindowTitle(tr("app_title"))
-        for trang, _, key, _ in self._cac_trang:
-            item = self.navigationInterface.widget(trang.objectName())
+        for page, _, key, _ in self._pages:
+            item = self.navigationInterface.widget(page.objectName())
             if item:
                 item.setText(tr(key))
 
 
 def main():
-    loi_du_lieu = None
+    data_error = config_backup = None
     try:
-        dam_bao_du_lieu()
+        ensure_data_dir()
     except OSError as e:
-        loi_du_lieu = e
-    ch = _doc_cau_hinh_an_toan()
-    if ch.ty_le != "auto":
-        os.environ["QT_SCALE_FACTOR"] = ch.ty_le
-    win_taskbar.dat_app_id_tien_trinh()
+        data_error = e
+    try:
+        # config.txt cua ban cu (section / key tieng Viet) -> dang moi, giu lai ban cu.
+        config_backup = config.upgrade_legacy_config(CONFIG_PATH)
+    except Exception as e:
+        config_backup = None
+        print(f"Khong doi duoc config.txt cu sang dang moi: {e}", file=sys.stderr)
+    cfg = _load_config_safe()
+    if cfg.scale != "auto":
+        os.environ["QT_SCALE_FACTOR"] = cfg.scale
+    win_taskbar.set_process_app_id()
 
     app = QApplication(sys.argv)
     app.setApplicationName("Guzz")
     app.setWindowIcon(QIcon(ICON_PATH))
 
-    cac_file = [os.path.abspath(a) for a in sys.argv[1:] if os.path.exists(a)]
-    if _gui_cho_ban_dang_chay(cac_file):
+    files = [os.path.abspath(a) for a in sys.argv[1:] if os.path.exists(a)]
+    if _send_to_running_instance(files):
         sys.exit(0)
 
-    dat_ngon_ngu(ch.ngon_ngu_giao_dien)
-    ap_dung_giao_dien(ch)
+    set_language(cfg.ui_language)
+    apply_appearance(cfg)
 
-    cua_so = CuaSoChinh(ch)
-    cua_so.show()
-    if loi_du_lieu:
-        cd.log.error("Khong tao duoc thu muc du lieu %s: %s", DATA_DIR, loi_du_lieu)
-    if cac_file:
-        cua_so.them_file(cac_file)
+    window = MainWindow(cfg)
+    window.show()
+    if data_error:
+        transcribe.log.error("Khong tao duoc thu muc du lieu %s: %s", DATA_DIR, data_error)
+    if config_backup:
+        transcribe.log.info("Da doi config.txt sang dang moi (section / key tieng Anh). Ban cu: %s", config_backup)
+    if files:
+        window.add_files(files)
     sys.exit(app.exec())
 
 

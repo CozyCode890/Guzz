@@ -15,467 +15,472 @@ from qfluentwidgets import (
     SpinBox, Theme, TitleLabel, setTheme, setThemeColor,
 )
 
-import am_thanh_io
-import cau_hinh as chh
-import chuyen_doi as cd
+import audio_io
+import config
+import transcribe
 import config_io as cio
-from duong_dan import FFMPEG_CUC_BO, PYTHON_NGUOI_NOI, RUNTIME_DIR
-from i18n import bo_dich, dat_ngon_ngu, tr
-from paths import CONFIG_MAU, CONFIG_PATH, DATA_DIR, DIR_CHUNG, PHIEN_BAN, dam_bao_du_lieu
-from su_kien import su_kien
+from app_paths import LOCAL_FFMPEG, DIARIZATION_PYTHON, RUNTIME_DIR
+from i18n import translator, set_language, tr
+from paths import DEFAULT_CONFIG_TEMPLATE, CONFIG_PATH, DATA_DIR, SHARED_DIR, VERSION, ensure_data_dir
+from events import events
 from widgets import (
-    MAU_LOI, Hang, HangCombo, HangDuongDan, HangSwitch, TheNhom, TrangCuon, bool_txt, chu_goi_y, mo_bang_windows,
+    ERROR_COLOR, SettingRow, ComboRow, PathRow, SwitchRow, GroupCard, ScrollPage, bool_txt, hint_label,
+    open_with_windows,
 )
 
-TEN_TRANG = "cai_dat"
-MAU_NHAN_MAC_DINH = "#009faa"
+PAGE_NAME = "settings"
+DEFAULT_ACCENT = "#009faa"
 
-CHU_DE = {"auto": Theme.AUTO, "light": Theme.LIGHT, "dark": Theme.DARK}
+THEME_MAP = {"auto": Theme.AUTO, "light": Theme.LIGHT, "dark": Theme.DARK}
 
 
-def ap_dung_giao_dien(ch: chh.CauHinh):
+def apply_appearance(cfg: config.Config):
     """Chu de va mau nhan theo cau hinh. main.py goi luc mo app."""
-    setTheme(CHU_DE.get(ch.chu_de, Theme.AUTO), lazy=True)
-    mau = QColor(ch.mau_nhan) if ch.mau_nhan else QColor(MAU_NHAN_MAC_DINH)
-    setThemeColor(mau if mau.isValid() else QColor(MAU_NHAN_MAC_DINH), lazy=True)
+    setTheme(THEME_MAP.get(cfg.theme, Theme.AUTO), lazy=True)
+    color = QColor(cfg.accent_color) if cfg.accent_color else QColor(DEFAULT_ACCENT)
+    setThemeColor(color if color.isValid() else QColor(DEFAULT_ACCENT), lazy=True)
 
 
-class TrangCaiDat(TrangCuon):
-    can_khoi_dong_lai = Signal()
-    doi_mica = Signal(bool)
+class SettingsPage(ScrollPage):
+    restart_requested = Signal()
+    mica_toggled = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__("settingsInterface", parent)
-        khung, root = self.khung, self.root
-        self._dang_nap = True
-        self._cho_nap = False
-        self._cac_the: list[TheNhom] = []
+        frame, root = self.frame, self.root
+        self._loading = True
+        self._reload_pending = False
+        self._cards: list[GroupCard] = []
 
-        self.tieu_de = TitleLabel(tr("set_title"), khung)
-        root.addWidget(self.tieu_de)
+        self.title = TitleLabel(tr("set_title"), frame)
+        root.addWidget(self.title)
 
         # ---- Giao dien ----
-        the = self._the("set_section_appearance")
-        self.hang_ngon_ngu = the.them(HangCombo("set_language", [("vi", "lang_vi"), ("en", "lang_en")], the))
-        self.hang_chu_de = the.them(HangCombo("set_theme", [("auto", "set_theme_auto"), ("light", "set_theme_light"),
-                                                            ("dark", "set_theme_dark")], the))
-        hang_mau = QHBoxLayout()
-        self.o_mau = ColorPickerButton(QColor(MAU_NHAN_MAC_DINH), tr("set_accent"), the)
-        self.nut_mau_mac_dinh = PushButton(FluentIcon.RETURN, tr("common_restore_default"), the)
-        hang_mau.addWidget(self.o_mau)
-        hang_mau.addWidget(self.nut_mau_mac_dinh)
-        hang_mau.addStretch(1)
-        khung_mau = self._hang_tu_layout("set_accent", hang_mau, the)
-        the.them(khung_mau)
-        self.hang_mica = the.them(HangSwitch("set_mica", "set_mica_hint", the))
-        self.hang_ty_le = the.them(HangCombo("set_scale", [(v, "set_scale_auto" if v == "auto" else None)
-                                                           for v in chh.CAC_TY_LE], the))
-        for i, (v, _) in enumerate(self.hang_ty_le.cac_muc):
+        card = self._card("set_section_appearance")
+        self.languages_row = card.add(ComboRow("set_language", [("vi", "lang_vi"), ("en", "lang_en")], card))
+        self.theme_row = card.add(ComboRow("set_theme", [("auto", "set_theme_auto"), ("light", "set_theme_light"),
+                                                         ("dark", "set_theme_dark")], card))
+        accent_row = QHBoxLayout()
+        self.accent_picker = ColorPickerButton(QColor(DEFAULT_ACCENT), tr("set_accent"), card)
+        self.btn_default_accent = PushButton(FluentIcon.RETURN, tr("common_restore_default"), card)
+        accent_row.addWidget(self.accent_picker)
+        accent_row.addWidget(self.btn_default_accent)
+        accent_row.addStretch(1)
+        accent_frame = self._row_from_layout("set_accent", accent_row, card)
+        card.add(accent_frame)
+        self.mica_row = card.add(SwitchRow("set_mica", "set_mica_hint", card))
+        self.scale_row = card.add(ComboRow("set_scale", [(v, "set_scale_auto" if v == "auto" else None)
+                                                         for v in config.SCALES], card))
+        for i, (v, _) in enumerate(self.scale_row.dir_entries):
             if v != "auto":
-                self.hang_ty_le.combo.setItemText(i, f"{float(v) * 100:.0f}%")
-        self.o_co_chu = SpinBox()
-        self.o_co_chu.setRange(8, 32)
-        self.hang_co_chu = the.them(Hang("set_log_font", self.o_co_chu, the))
-        self.hang_nho_cua_so = the.them(HangSwitch("set_remember_window", parent=the))
+                self.scale_row.combo.setItemText(i, f"{float(v) * 100:.0f}%")
+        self.font_size_spin = SpinBox()
+        self.font_size_spin.setRange(8, 32)
+        self.font_size_row = card.add(SettingRow("set_log_font", self.font_size_spin, card))
+        self.remember_window_row = card.add(SwitchRow("set_remember_window", parent=card))
 
         # ---- Ban go chu ----
-        the = self._the("set_section_output")
-        self.hang_thu_muc_ra = the.them(HangDuongDan("set_output_folder", the, "thu_muc", "conv_save_to_placeholder"))
-        self.o_mau_ten = LineEdit()
-        self.o_mau_ten.setMinimumWidth(300)
-        self.hang_mau_ten = the.them(Hang("set_name_template", self.o_mau_ten, the))
-        self.xem_truoc_ten = chu_goi_y("", the)
-        the.lay.addWidget(self.xem_truoc_ten)
-        self.hang_duoi = the.them(HangCombo("set_extension", [(".txt", None), (".md", None)], the))
-        self.hang_trung_ten = the.them(HangCombo("set_on_conflict", [
-            ("danh_so", "set_conflict_number"), ("ghi_de", "set_conflict_overwrite"),
-            ("bo_qua", "set_conflict_skip")], the, rong=300))
-        self.hang_ma_hoa = the.them(HangCombo("set_encoding", [("utf-8", "set_encoding_utf8"),
-                                                               ("utf-8-sig", "set_encoding_bom")], the, rong=300))
-        self.hang_xuong_dong = the.them(HangCombo("set_newline", [("crlf", "set_newline_crlf"),
-                                                                  ("lf", "set_newline_lf")], the))
-        self.hang_mo_khi_xong = the.them(HangCombo("set_open_when_done", [
-            ("khong", "set_open_nothing"), ("file", "set_open_file"), ("thu_muc", "set_open_folder")], the))
-        self.hang_phan_dau = the.them(HangSwitch("set_header", "set_header_hint", the))
-        self.hang_danh_dau = the.them(HangSwitch("set_chunk_markers", "set_chunk_markers_hint", the))
-        self.hang_luu_ban_do = the.them(HangSwitch("set_save_map", "set_save_map_hint", the))
-        self.hang_luu_sach = the.them(HangSwitch("set_save_clean", "set_save_clean_hint", the))
+        card = self._card("set_section_output")
+        self.results_folder_row = card.add(PathRow("set_output_folder", card, "thu_muc", "conv_save_to_placeholder"))
+        self.template_edit = LineEdit()
+        self.template_edit.setMinimumWidth(300)
+        self.template_row = card.add(SettingRow("set_name_template", self.template_edit, card))
+        self.filename_preview = hint_label("", card)
+        card.box.addWidget(self.filename_preview)
+        self.extension_row = card.add(ComboRow("set_extension", [(".txt", None), (".md", None)], card))
+        self.conflict_row = card.add(ComboRow("set_on_conflict", [
+            (config.CONFLICT_NUMBER, "set_conflict_number"), (config.CONFLICT_OVERWRITE, "set_conflict_overwrite"),
+            (config.CONFLICT_SKIP, "set_conflict_skip")], card, width=300))
+        self.encoding_row = card.add(ComboRow("set_encoding", [("utf-8", "set_encoding_utf8"),
+                                                               ("utf-8-sig", "set_encoding_bom")], card, width=300))
+        self.newline_row = card.add(ComboRow("set_newline", [("crlf", "set_newline_crlf"),
+                                                             ("lf", "set_newline_lf")], card))
+        self.open_when_done_row = card.add(ComboRow("set_open_when_done", [
+            (config.OPEN_NONE, "set_open_nothing"), (config.OPEN_FILE, "set_open_file"),
+            (config.OPEN_FOLDER, "set_open_folder")], card))
+        self.header_row = card.add(SwitchRow("set_header", "set_header_hint", card))
+        self.chunk_markers_row = card.add(SwitchRow("set_chunk_markers", "set_chunk_markers_hint", card))
+        self.save_map_row = card.add(SwitchRow("set_save_map", "set_save_map_hint", card))
+        self.save_clean_row = card.add(SwitchRow("set_save_clean", "set_save_clean_hint", card))
 
         # ---- Hang doi ----
-        the = self._the("set_section_queue")
-        self.hang_khi_loi = the.them(HangCombo("set_on_error", [("tiep_tuc", "set_on_error_continue"),
-                                                                ("dung", "set_on_error_stop")], the, rong=300))
-        self.hang_thong_bao = the.them(HangSwitch("set_notify", "set_notify_hint", the))
-        self.hang_am_bao = the.them(HangSwitch("set_sound", parent=the))
-        self.hang_chong_ngu = the.them(HangSwitch("set_keep_awake", "set_keep_awake_hint", the))
-        self.hang_nho_thu_muc = the.them(HangSwitch("set_remember_folder", parent=the))
-        self.hang_thu_muc_mo = the.them(HangDuongDan("set_open_dialog_folder", the, "thu_muc",
-                                                     "set_open_dialog_folder_placeholder"))
-        self.hang_thu_muc_con = the.them(HangSwitch("set_subfolders", parent=the))
-        self.o_duoi_nhan = LineEdit()
-        self.o_duoi_nhan.setMinimumWidth(360)
-        self.hang_duoi_nhan = the.them(Hang("set_accepted_ext", self.o_duoi_nhan, the))
-        self.o_duoi_video = LineEdit()
-        self.o_duoi_video.setMinimumWidth(360)
-        self.hang_duoi_video = the.them(Hang("video_ext", self.o_duoi_video, the))
+        card = self._card("set_section_queue")
+        self.on_error_row = card.add(ComboRow("set_on_error", [(config.ON_ERROR_CONTINUE, "set_on_error_continue"),
+                                                               (config.ON_ERROR_STOP, "set_on_error_stop")],
+                                              card, width=300))
+        self.notify_row = card.add(SwitchRow("set_notify", "set_notify_hint", card))
+        self.sound_row = card.add(SwitchRow("set_sound", parent=card))
+        self.keep_awake_row = card.add(SwitchRow("set_keep_awake", "set_keep_awake_hint", card))
+        self.remember_folder_row = card.add(SwitchRow("set_remember_folder", parent=card))
+        self.browse_folder_row = card.add(PathRow("set_open_dialog_folder", card, "thu_muc",
+                                                  "set_open_dialog_folder_placeholder"))
+        self.subfolders_row = card.add(SwitchRow("set_subfolders", parent=card))
+        self.audio_ext_edit = LineEdit()
+        self.audio_ext_edit.setMinimumWidth(360)
+        self.audio_ext_row = card.add(SettingRow("set_accepted_ext", self.audio_ext_edit, card))
+        self.video_ext_edit = LineEdit()
+        self.video_ext_edit.setMinimumWidth(360)
+        self.video_ext_row = card.add(SettingRow("video_ext", self.video_ext_edit, card))
 
         # ---- He thong ----
-        the = self._the("set_section_system")
-        self.hang_tam = the.them(HangDuongDan("set_temp_folder", the, "thu_muc", "set_temp_placeholder"))
-        hang_don = QHBoxLayout()
-        self.nut_don_tam = PushButton(FluentIcon.BROOM, tr("set_btn_clean_temp"), the)
-        self.nut_mo_tam = PushButton(FluentIcon.FOLDER, tr("set_btn_open_temp"), the)
-        self.nut_don_tam.clicked.connect(self._don_tam)
-        self.nut_mo_tam.clicked.connect(self._mo_tam)
-        self.nhan_tam = CaptionLabel("", the)
-        hang_don.addWidget(self.nut_don_tam)
-        hang_don.addWidget(self.nut_mo_tam)
-        hang_don.addWidget(self.nhan_tam, 1)
-        the.lay.addLayout(hang_don)
-        self.hang_xoa_tam = the.them(HangSwitch("set_delete_temp", "set_delete_temp_hint", the))
-        self.hang_ffmpeg = the.them(HangDuongDan("set_ffmpeg", the, "ffmpeg.exe (ffmpeg.exe)", "nn_auto"))
-        self.nhan_ffmpeg = chu_goi_y("", the)
-        the.lay.addWidget(self.nhan_ffmpeg)
-        self.hang_muc_log = the.them(HangCombo("set_log_level", [("INFO", "set_log_info"),
-                                                                 ("DEBUG", "set_log_debug")], the))
-        self.o_log_mb = SpinBox()
-        self.o_log_mb.setRange(1, 100)
-        self.o_log_so = SpinBox()
-        self.o_log_so.setRange(0, 50)
-        self.hang_log_mb = the.them(Hang("set_log_size", self.o_log_mb, the))
-        self.hang_log_so = the.them(Hang("set_log_count", self.o_log_so, the))
+        card = self._card("set_section_system")
+        self.temp_folder_row = card.add(PathRow("set_temp_folder", card, "thu_muc", "set_temp_placeholder"))
+        clean_row = QHBoxLayout()
+        self.btn_clean_temp = PushButton(FluentIcon.BROOM, tr("set_btn_clean_temp"), card)
+        self.btn_open_temp = PushButton(FluentIcon.FOLDER, tr("set_btn_open_temp"), card)
+        self.btn_clean_temp.clicked.connect(self._clean_temp)
+        self.btn_open_temp.clicked.connect(self._open_temp)
+        self.temp_label = CaptionLabel("", card)
+        clean_row.addWidget(self.btn_clean_temp)
+        clean_row.addWidget(self.btn_open_temp)
+        clean_row.addWidget(self.temp_label, 1)
+        card.box.addLayout(clean_row)
+        self.delete_temp_row = card.add(SwitchRow("set_delete_temp", "set_delete_temp_hint", card))
+        self.ffmpeg_row = card.add(PathRow("set_ffmpeg", card, "ffmpeg.exe (ffmpeg.exe)", "nn_auto"))
+        self.ffmpeg_label = hint_label("", card)
+        card.box.addWidget(self.ffmpeg_label)
+        self.log_level_row = card.add(ComboRow("set_log_level", [("INFO", "set_log_info"),
+                                                                 ("DEBUG", "set_log_debug")], card))
+        self.log_size_spin = SpinBox()
+        self.log_size_spin.setRange(1, 100)
+        self.log_count_spin = SpinBox()
+        self.log_count_spin.setRange(0, 50)
+        self.log_size_row = card.add(SettingRow("set_log_size", self.log_size_spin, card))
+        self.log_count_row = card.add(SettingRow("set_log_count", self.log_count_spin, card))
 
         # ---- Thong tin ----
-        the = self._the("set_section_about")
-        self.nhan_phien_ban = CaptionLabel("", the)
-        self.nhan_phien_ban.setWordWrap(True)
-        self.nhan_phien_ban.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        the.lay.addWidget(self.nhan_phien_ban)
-        hang_nut = QHBoxLayout()
-        self.nut_mo_du_lieu = PushButton(FluentIcon.FOLDER, tr("set_btn_open_data"), the)
-        self.nut_mo_config = PushButton(FluentIcon.EDIT, tr("set_btn_open_config"), the)
-        self.nut_khoi_dong_lai = PushButton(FluentIcon.UPDATE, tr("set_btn_restart"), the)
-        self.nut_mac_dinh = PushButton(FluentIcon.CANCEL, tr("set_btn_reset"), the)
-        self.nut_mo_du_lieu.clicked.connect(lambda: mo_bang_windows(DATA_DIR))
-        self.nut_mo_config.clicked.connect(lambda: mo_bang_windows(CONFIG_PATH))
-        self.nut_khoi_dong_lai.clicked.connect(self.can_khoi_dong_lai.emit)
-        self.nut_mac_dinh.clicked.connect(self._khoi_phuc_mac_dinh)
-        for n in (self.nut_mo_du_lieu, self.nut_mo_config, self.nut_khoi_dong_lai, self.nut_mac_dinh):
-            hang_nut.addWidget(n)
-        hang_nut.addStretch(1)
-        the.lay.addLayout(hang_nut)
+        card = self._card("set_section_about")
+        self.version_label = CaptionLabel("", card)
+        self.version_label.setWordWrap(True)
+        self.version_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        card.box.addWidget(self.version_label)
+        buttons_row = QHBoxLayout()
+        self.btn_open_data = PushButton(FluentIcon.FOLDER, tr("set_btn_open_data"), card)
+        self.btn_open_config = PushButton(FluentIcon.EDIT, tr("set_btn_open_config"), card)
+        self.btn_restart = PushButton(FluentIcon.UPDATE, tr("set_btn_restart"), card)
+        self.btn_reset = PushButton(FluentIcon.CANCEL, tr("set_btn_reset"), card)
+        self.btn_open_data.clicked.connect(lambda: open_with_windows(DATA_DIR))
+        self.btn_open_config.clicked.connect(lambda: open_with_windows(CONFIG_PATH))
+        self.btn_restart.clicked.connect(self.restart_requested.emit)
+        self.btn_reset.clicked.connect(self._restore_defaults)
+        for n in (self.btn_open_data, self.btn_open_config, self.btn_restart, self.btn_reset):
+            buttons_row.addWidget(n)
+        buttons_row.addStretch(1)
+        card.box.addLayout(buttons_row)
         root.addStretch(1)
 
-        bo_dich.doi_ngon_ngu.connect(self._doi_ngon_ngu)
-        su_kien.cau_hinh_doi.connect(self._cau_hinh_doi)
-        self._noi_tin_hieu()
-        self._nap_du_lieu()
+        translator.retranslate.connect(self._retranslate)
+        events.config_changed.connect(self._on_config_changed)
+        self._connect_signals()
+        self._load_data()
 
-    def _cau_hinh_doi(self, nguon: str):
-        """Trang dang an thi de danh: _nap_du_lieu con do ca thu muc tam."""
-        if nguon == TEN_TRANG:
+    def _on_config_changed(self, source: str):
+        """Trang dang an thi de danh: _load_data con do ca thu muc tam."""
+        if source == PAGE_NAME:
             return
         if self.isVisible():
-            self._nap_du_lieu()
+            self._load_data()
         else:
-            self._cho_nap = True
+            self._reload_pending = True
 
     def showEvent(self, e):
         super().showEvent(e)
-        if self._cho_nap:
-            self._cho_nap = False
-            self._nap_du_lieu()
+        if self._reload_pending:
+            self._reload_pending = False
+            self._load_data()
 
-    def _the(self, key, goi_y=None) -> TheNhom:
-        the = TheNhom(key, goi_y, self.khung)
-        self.root.addWidget(the)
-        self._cac_the.append(the)
-        return the
+    def _card(self, key, hint=None) -> GroupCard:
+        card = GroupCard(key, hint, self.frame)
+        self.root.addWidget(card)
+        self._cards.append(card)
+        return card
 
     @staticmethod
-    def _hang_tu_layout(nhan_key, layout, parent):
+    def _row_from_layout(label_key, layout, parent):
         from PySide6.QtWidgets import QWidget
-        o = QWidget()
-        o.setLayout(layout)
+        field = QWidget()
+        field.setLayout(layout)
         layout.setContentsMargins(0, 0, 0, 0)
-        return Hang(nhan_key, o, parent, gian=True)
+        return SettingRow(label_key, field, parent, stretch=True)
 
     # ------------------------------------------------------------ tin hieu
 
-    def _noi_tin_hieu(self):
-        def sw(hang, muc, key):
-            hang.switch.checkedChanged.connect(lambda v: self._dat(muc, key, bool_txt(v)))
+    def _connect_signals(self):
+        def sw(row, section, key):
+            row.switch.checkedChanged.connect(lambda v: self._write(section, key, bool_txt(v)))
 
-        def combo(hang, muc, key, sau=None):
-            def doi(v):
-                if self._dat(muc, key, v) and sau:
-                    sau(v)
-            hang.doi.connect(doi)
+        def combo(row, section, key, after=None):
+            def changed(v):
+                if self._write(section, key, v) and after:
+                    after(v)
+            row.changed.connect(changed)
 
-        combo(self.hang_ngon_ngu, "GIAO_DIEN", "ngon_ngu", dat_ngon_ngu)
-        combo(self.hang_chu_de, "GIAO_DIEN", "chu_de", lambda v: setTheme(CHU_DE[v], lazy=True))
-        self.o_mau.colorChanged.connect(self._doi_mau)
-        self.nut_mau_mac_dinh.clicked.connect(lambda: self._doi_mau(QColor(MAU_NHAN_MAC_DINH), mac_dinh=True))
-        self.hang_mica.switch.checkedChanged.connect(
-            lambda v: self._dat("GIAO_DIEN", "hieu_ung_mica", bool_txt(v)) and self.doi_mica.emit(v))
-        combo(self.hang_ty_le, "GIAO_DIEN", "ty_le_hien_thi", lambda _: self._bao_khoi_dong_lai())
-        self.o_co_chu.valueChanged.connect(
-            lambda v: self._dat("GIAO_DIEN", "co_chu_nhat_ky", v) and su_kien.co_nhat_ky_doi.emit(v))
-        sw(self.hang_nho_cua_so, "GIAO_DIEN", "nho_kich_thuoc_cua_so")
+        combo(self.languages_row, "GUI", "language", set_language)
+        combo(self.theme_row, "GUI", "theme", lambda v: setTheme(THEME_MAP[v], lazy=True))
+        self.accent_picker.colorChanged.connect(self._on_accent_changed)
+        self.btn_default_accent.clicked.connect(lambda: self._on_accent_changed(QColor(DEFAULT_ACCENT), default=True))
+        self.mica_row.switch.checkedChanged.connect(
+            lambda v: self._write("GUI", "mica", bool_txt(v)) and self.mica_toggled.emit(v))
+        combo(self.scale_row, "GUI", "scale", lambda _: self._notify_restart())
+        self.font_size_spin.valueChanged.connect(
+            lambda v: self._write("GUI", "log_font_size", v) and events.log_font_size_changed.emit(v))
+        sw(self.remember_window_row, "GUI", "remember_window")
 
-        self.hang_thu_muc_ra.da_sua.connect(lambda v: self._dat("KET_QUA", "thu_muc_ra", v))
-        self.o_mau_ten.textChanged.connect(self._xem_truoc_ten)
-        self.o_mau_ten.editingFinished.connect(self._luu_mau_ten)
-        combo(self.hang_duoi, "KET_QUA", "duoi_file_ra", lambda _: self._xem_truoc_ten())
-        combo(self.hang_trung_ten, "KET_QUA", "khi_trung_ten")
-        combo(self.hang_ma_hoa, "KET_QUA", "ma_hoa")
-        combo(self.hang_xuong_dong, "KET_QUA", "xuong_dong")
-        combo(self.hang_mo_khi_xong, "KET_QUA", "mo_khi_xong")
-        sw(self.hang_phan_dau, "KET_QUA", "them_phan_dau")
-        sw(self.hang_danh_dau, "KET_QUA", "danh_dau_doan")
-        sw(self.hang_luu_ban_do, "KET_QUA", "luu_ban_do_nguoi_noi")
-        sw(self.hang_luu_sach, "KET_QUA", "luu_audio_da_lam_sach")
+        self.results_folder_row.edited.connect(lambda v: self._write("OUTPUT", "output_dir", v))
+        self.template_edit.textChanged.connect(self._update_filename_preview)
+        self.template_edit.editingFinished.connect(self._save_filename_template)
+        combo(self.extension_row, "OUTPUT", "extension", lambda _: self._update_filename_preview())
+        combo(self.conflict_row, "OUTPUT", "on_conflict")
+        combo(self.encoding_row, "OUTPUT", "encoding")
+        combo(self.newline_row, "OUTPUT", "newline")
+        combo(self.open_when_done_row, "OUTPUT", "open_when_done")
+        sw(self.header_row, "OUTPUT", "add_header")
+        sw(self.chunk_markers_row, "OUTPUT", "mark_chunks")
+        sw(self.save_map_row, "OUTPUT", "save_speaker_map")
+        sw(self.save_clean_row, "OUTPUT", "save_clean_audio")
 
-        combo(self.hang_khi_loi, "HANG_DOI", "khi_file_loi")
-        sw(self.hang_thong_bao, "HANG_DOI", "thong_bao_khi_xong")
-        sw(self.hang_am_bao, "HANG_DOI", "am_bao_khi_xong")
-        sw(self.hang_chong_ngu, "HANG_DOI", "chong_ngu")
-        sw(self.hang_nho_thu_muc, "HANG_DOI", "nho_thu_muc_chon_file")
-        self.hang_thu_muc_mo.da_sua.connect(lambda v: self._dat("HANG_DOI", "thu_muc_chon_file", v))
-        sw(self.hang_thu_muc_con, "HANG_DOI", "them_thu_muc_con")
-        self.o_duoi_nhan.editingFinished.connect(
-            lambda: self._luu_duoi(self.o_duoi_nhan, "XU_LY_AM_THANH", "duoi_file_nhan"))
-        self.o_duoi_video.editingFinished.connect(
-            lambda: self._luu_duoi(self.o_duoi_video, "XU_LY_VIDEO", "duoi_file_video"))
+        combo(self.on_error_row, "QUEUE", "on_file_error")
+        sw(self.notify_row, "QUEUE", "notify_when_done")
+        sw(self.sound_row, "QUEUE", "sound_when_done")
+        sw(self.keep_awake_row, "QUEUE", "keep_awake")
+        sw(self.remember_folder_row, "QUEUE", "remember_browse_folder")
+        self.browse_folder_row.edited.connect(lambda v: self._write("QUEUE", "browse_folder", v))
+        sw(self.subfolders_row, "QUEUE", "include_subfolders")
+        self.audio_ext_edit.editingFinished.connect(
+            lambda: self._save_extensions(self.audio_ext_edit, "AUDIO", "extensions"))
+        self.video_ext_edit.editingFinished.connect(
+            lambda: self._save_extensions(self.video_ext_edit, "VIDEO", "extensions"))
 
-        self.hang_tam.da_sua.connect(lambda v: self._dat("HE_THONG", "thu_muc_tam", v or "tmp")
-                                     and self._cap_nhat_tam())
-        sw(self.hang_xoa_tam, "HE_THONG", "xoa_thu_muc_tam_khi_xong")
-        self.hang_ffmpeg.da_sua.connect(lambda v: self._dat("HE_THONG", "duong_dan_ffmpeg", v or "auto")
-                                        and self._cap_nhat_ffmpeg())
-        combo(self.hang_muc_log, "HE_THONG", "muc_nhat_ky", lambda _: self._ap_dung_log())
-        self.o_log_mb.valueChanged.connect(lambda v: self._dat("HE_THONG", "dung_luong_log_mb", v)
-                                           and self._ap_dung_log())
-        self.o_log_so.valueChanged.connect(lambda v: self._dat("HE_THONG", "so_file_log_cu", v)
-                                           and self._ap_dung_log())
+        self.temp_folder_row.edited.connect(lambda v: self._write("SYSTEM", "temp_folder", v or "tmp")
+                                            and self._update_temp())
+        sw(self.delete_temp_row, "SYSTEM", "delete_temp_when_done")
+        self.ffmpeg_row.edited.connect(lambda v: self._write("SYSTEM", "ffmpeg_path", v or "auto")
+                                       and self._update_ffmpeg())
+        combo(self.log_level_row, "SYSTEM", "log_level", lambda _: self._apply_logging())
+        self.log_size_spin.valueChanged.connect(lambda v: self._write("SYSTEM", "log_size_mb", v)
+                                                and self._apply_logging())
+        self.log_count_spin.valueChanged.connect(lambda v: self._write("SYSTEM", "old_log_count", v)
+                                                 and self._apply_logging())
 
     # ------------------------------------------------------------ nap / ghi
 
-    def _nap_du_lieu(self):
-        self._dang_nap = True
+    def _load_data(self):
+        self._loading = True
         try:
-            ch = chh.doc_cau_hinh(CONFIG_PATH)
-            tho = {k: cio.lay_gia_tri(m, k, CONFIG_PATH) or "" for m, k in (
-                ("KET_QUA", "thu_muc_ra"), ("HANG_DOI", "thu_muc_chon_file"), ("HE_THONG", "thu_muc_tam"),
-                ("HE_THONG", "duong_dan_ffmpeg"))}
+            cfg = config.load_config(CONFIG_PATH)
+            raw = {k: cio.get_value(m, k, CONFIG_PATH) or "" for m, k in (
+                ("OUTPUT", "output_dir"), ("QUEUE", "browse_folder"), ("SYSTEM", "temp_folder"),
+                ("SYSTEM", "ffmpeg_path"))}
         except Exception as e:
             InfoBar.error(tr("set_title"), f"config.txt: {e}", parent=self, position=InfoBarPosition.TOP)
-            self._dang_nap = False
+            self._loading = False
             return
-        self._ch = ch
-        self.hang_ngon_ngu.dat(ch.ngon_ngu_giao_dien)
-        self.hang_chu_de.dat(ch.chu_de)
-        mau = QColor(ch.mau_nhan) if ch.mau_nhan else QColor(MAU_NHAN_MAC_DINH)
-        self.o_mau.setColor(mau if mau.isValid() else QColor(MAU_NHAN_MAC_DINH))
-        self.hang_mica.switch.setChecked(ch.mica)
-        self.hang_ty_le.dat(ch.ty_le)
-        self.o_co_chu.setValue(ch.co_chu_nhat_ky)
-        self.hang_nho_cua_so.switch.setChecked(ch.nho_cua_so)
+        self._cfg = cfg
+        self.languages_row.select(cfg.ui_language)
+        self.theme_row.select(cfg.theme)
+        color = QColor(cfg.accent_color) if cfg.accent_color else QColor(DEFAULT_ACCENT)
+        self.accent_picker.setColor(color if color.isValid() else QColor(DEFAULT_ACCENT))
+        self.mica_row.switch.setChecked(cfg.mica)
+        self.scale_row.select(cfg.scale)
+        self.font_size_spin.setValue(cfg.log_font_size)
+        self.remember_window_row.switch.setChecked(cfg.remember_window_size)
 
-        self.hang_thu_muc_ra.setText(tho["thu_muc_ra"])
-        self.o_mau_ten.setText(ch.mau_ten_file)
-        self.hang_duoi.dat(ch.duoi_file_ra)
-        self.hang_trung_ten.dat(ch.khi_trung_ten)
-        self.hang_ma_hoa.dat(ch.ma_hoa)
-        self.hang_xuong_dong.dat(ch.xuong_dong)
-        self.hang_mo_khi_xong.dat(ch.mo_khi_xong)
-        self.hang_phan_dau.switch.setChecked(ch.them_phan_dau)
-        self.hang_danh_dau.switch.setChecked(ch.danh_dau_doan)
-        self.hang_luu_ban_do.switch.setChecked(ch.luu_ban_do_nguoi_noi)
-        self.hang_luu_sach.switch.setChecked(ch.luu_audio_da_lam_sach)
+        self.results_folder_row.setText(raw["output_dir"])
+        self.template_edit.setText(cfg.filename_template)
+        self.extension_row.select(cfg.output_ext)
+        self.conflict_row.select(cfg.on_conflict)
+        self.encoding_row.select(cfg.encoding)
+        self.newline_row.select(cfg.newline)
+        self.open_when_done_row.select(cfg.open_when_done)
+        self.header_row.switch.setChecked(cfg.add_header)
+        self.chunk_markers_row.switch.setChecked(cfg.mark_chunks)
+        self.save_map_row.switch.setChecked(cfg.save_speaker_map)
+        self.save_clean_row.switch.setChecked(cfg.save_clean_audio)
 
-        self.hang_khi_loi.dat(ch.khi_file_loi)
-        self.hang_thong_bao.switch.setChecked(ch.thong_bao_khi_xong)
-        self.hang_am_bao.switch.setChecked(ch.am_bao_khi_xong)
-        self.hang_chong_ngu.switch.setChecked(ch.chong_ngu)
-        self.hang_nho_thu_muc.switch.setChecked(ch.nho_thu_muc_chon_file)
-        self.hang_thu_muc_mo.setText(tho["thu_muc_chon_file"])
-        self.hang_thu_muc_con.switch.setChecked(ch.them_thu_muc_con)
-        self.o_duoi_nhan.setText(", ".join(ch.duoi_file_nhan))
-        self.o_duoi_video.setText(", ".join(ch.duoi_file_video))
+        self.on_error_row.select(cfg.queue_on_error)
+        self.notify_row.switch.setChecked(cfg.notify_when_done)
+        self.sound_row.switch.setChecked(cfg.sound_when_done)
+        self.keep_awake_row.switch.setChecked(cfg.keep_awake)
+        self.remember_folder_row.switch.setChecked(cfg.remember_browse_folder)
+        self.browse_folder_row.setText(raw["browse_folder"])
+        self.subfolders_row.switch.setChecked(cfg.include_subfolders)
+        self.audio_ext_edit.setText(", ".join(cfg.accepted_extensions))
+        self.video_ext_edit.setText(", ".join(cfg.video_extensions))
 
-        self.hang_tam.setText("" if tho["thu_muc_tam"] == "tmp" else tho["thu_muc_tam"])
-        self.hang_xoa_tam.switch.setChecked(ch.xoa_thu_muc_tam_khi_xong)
-        self.hang_ffmpeg.setText("" if tho["duong_dan_ffmpeg"].lower() == "auto" else tho["duong_dan_ffmpeg"])
-        self.hang_muc_log.dat(ch.muc_nhat_ky)
-        self.o_log_mb.setValue(ch.dung_luong_log_mb)
-        self.o_log_so.setValue(ch.so_file_log_cu)
-        self._dang_nap = False
+        self.temp_folder_row.setText("" if raw["temp_folder"] == "tmp" else raw["temp_folder"])
+        self.delete_temp_row.switch.setChecked(cfg.delete_temp_when_done)
+        self.ffmpeg_row.setText("" if raw["ffmpeg_path"].lower() == "auto" else raw["ffmpeg_path"])
+        self.log_level_row.select(cfg.log_level)
+        self.log_size_spin.setValue(cfg.log_size_mb)
+        self.log_count_spin.setValue(cfg.old_log_count)
+        self._loading = False
 
-        self._xem_truoc_ten()
-        self._cap_nhat_tam()
-        self._cap_nhat_ffmpeg()
-        self._cap_nhat_thong_tin()
+        self._update_filename_preview()
+        self._update_temp()
+        self._update_ffmpeg()
+        self._update_info()
 
-    def _dat(self, muc: str, key: str, gia_tri) -> bool:
+    def _write(self, section: str, key: str, value) -> bool:
         """Ghi mot gia tri. Tra ve True neu da ghi (de noi tiep hanh dong ap dung)."""
-        if self._dang_nap:
+        if self._loading:
             return False
         try:
-            cio.dat_gia_tri(muc, key, gia_tri, CONFIG_PATH)
-            self._ch = chh.doc_cau_hinh(CONFIG_PATH)
+            cio.set_value(section, key, value, CONFIG_PATH)
+            self._cfg = config.load_config(CONFIG_PATH)
         except Exception as e:
             InfoBar.error(tr("set_title"), str(e), parent=self, position=InfoBarPosition.TOP)
             return False
-        su_kien.cau_hinh_doi.emit(TEN_TRANG)
+        events.config_changed.emit(PAGE_NAME)
         return True
 
-    def _doi_mau(self, mau: QColor, mac_dinh=False):
-        if mac_dinh:
-            self._dang_nap = True
-            self.o_mau.setColor(mau)
-            self._dang_nap = False
-        if self._dat("GIAO_DIEN", "mau_nhan", "" if mac_dinh else mau.name()):
-            setThemeColor(mau, lazy=True)
+    def _on_accent_changed(self, color: QColor, default=False):
+        if default:
+            self._loading = True
+            self.accent_picker.setColor(color)
+            self._loading = False
+        if self._write("GUI", "accent_color", "" if default else color.name()):
+            setThemeColor(color, lazy=True)
 
-    def _bao_khoi_dong_lai(self):
-        thanh = InfoBar.info(tr("set_title"), tr("set_restart_needed"), parent=self,
-                             position=InfoBarPosition.TOP, duration=10000)
-        nut = PushButton(tr("set_btn_restart"))
-        nut.clicked.connect(self.can_khoi_dong_lai.emit)
-        thanh.addWidget(nut)
+    def _notify_restart(self):
+        bar = InfoBar.info(tr("set_title"), tr("set_restart_needed"), parent=self,
+                           position=InfoBarPosition.TOP, duration=10000)
+        button = PushButton(tr("set_btn_restart"))
+        button.clicked.connect(self.restart_requested.emit)
+        bar.addWidget(button)
 
-    def _xem_truoc_ten(self, *_):
-        ch = dataclasses.replace(getattr(self, "_ch", chh.CauHinh()), mau_ten_file=self.o_mau_ten.text().strip()
-                                 or "{ten}", duoi_file_ra=self.hang_duoi.gia_tri() or ".txt")
+    def _update_filename_preview(self, *_):
+        cfg = dataclasses.replace(getattr(self, "_cfg", config.Config()),
+                                  filename_template=self.template_edit.text().strip()
+                                  or config.Config.filename_template,
+                                  output_ext=self.extension_row.value() or ".txt")
         try:
-            chh.kiem_tra(dataclasses.replace(ch, nn_bat=False))
-            vi_du = ch.ten_file_ra(r"C:\Recording (3).m4a", luc_ghi=datetime(2026, 9, 10, 8, 11))
-            self.xem_truoc_ten.setText(tr("set_name_preview", vi_du))
-            self.xem_truoc_ten.setTextColor("#8a8a8a", "#8a8a8a")
+            config.validate_config(dataclasses.replace(cfg, diarization_enabled=False))
+            example = cfg.output_filename(r"C:\Recording (3).m4a", recorded_at=datetime(2026, 9, 10, 8, 11))
+            self.filename_preview.setText(tr("set_name_preview", example))
+            self.filename_preview.setTextColor("#8a8a8a", "#8a8a8a")
         except ValueError:
-            self.xem_truoc_ten.setText(tr("set_name_invalid"))
-            self.xem_truoc_ten.setTextColor(*MAU_LOI)
+            self.filename_preview.setText(tr("set_name_invalid"))
+            self.filename_preview.setTextColor(*ERROR_COLOR)
 
-    def _luu_mau_ten(self):
-        mau = self.o_mau_ten.text().strip() or "{ten}"
+    def _save_filename_template(self):
+        template = self.template_edit.text().strip() or config.Config.filename_template
         try:
-            chh.kiem_tra(dataclasses.replace(chh.CauHinh(), mau_ten_file=mau))
+            config.validate_config(dataclasses.replace(config.Config(), filename_template=template))
         except ValueError as e:
             InfoBar.error(tr("set_title"), str(e), parent=self, position=InfoBarPosition.TOP)
             return
-        self._dat("KET_QUA", "mau_ten_file", mau)
+        self._write("OUTPUT", "filename_template", template)
 
-    def _luu_duoi(self, o: LineEdit, muc: str, key: str):
+    def _save_extensions(self, item: LineEdit, section: str, key: str):
         """Danh sach duoi file: bo trong, chen dau cham con thieu. Xoa trang het thi lay lai gia tri cu."""
-        duoi = [d.strip().lower() for d in o.text().replace(";", ",").split(",") if d.strip()]
-        duoi = [d if d.startswith(".") else "." + d for d in duoi]
-        if duoi:
-            self._dat(muc, key, ",".join(duoi))
-        o.setText(", ".join(duoi or getattr(self._ch, key)))
+        ext = [d.strip().lower() for d in item.text().replace(";", ",").split(",") if d.strip()]
+        ext = [d if d.startswith(".") else "." + d for d in ext]
+        if ext:
+            self._write(section, key, ",".join(ext))
+        item.setText(", ".join(ext or getattr(self._cfg, config.setting_attr(section, key))))
 
-    def _ap_dung_log(self):
+    def _apply_logging(self):
         try:
-            cd.cai_dat_log(chh.doc_cau_hinh(CONFIG_PATH))
+            transcribe.setup_logging(config.load_config(CONFIG_PATH))
         except Exception as e:
             InfoBar.error(tr("set_title"), str(e), parent=self, position=InfoBarPosition.TOP)
 
     # ------------------------------------------------------------ thu muc tam, ffmpeg, thong tin
 
     @staticmethod
-    def _tong_byte(goc: str) -> int:
+    def _total_bytes(base: str) -> int:
         """Tong dung luong mot thu muc. scandir tra san kich thuoc, khoi stat lai tung file."""
-        tong = 0
+        total = 0
         try:
-            with os.scandir(goc) as cac_muc:
-                for muc in cac_muc:
+            with os.scandir(base) as entries:
+                for section in entries:
                     try:
-                        tong += (TrangCaiDat._tong_byte(muc.path) if muc.is_dir(follow_symlinks=False)
-                                 else muc.stat(follow_symlinks=False).st_size)
+                        total += (SettingsPage._total_bytes(section.path) if section.is_dir(follow_symlinks=False)
+                                  else section.stat(follow_symlinks=False).st_size)
                     except OSError:
                         pass
         except OSError:
             pass
-        return tong
+        return total
 
-    def _cap_nhat_tam(self):
-        goc = chh.thu_muc_tam_goc(self._ch)
-        tong = so = 0
-        if os.path.isdir(goc):
-            tong = self._tong_byte(goc)
+    def _update_temp(self):
+        base = config.temp_root(self._cfg)
+        total = nums = 0
+        if os.path.isdir(base):
+            total = self._total_bytes(base)
             try:
-                with os.scandir(goc) as cac_muc:
-                    so = sum(1 for m in cac_muc if m.is_dir(follow_symlinks=False))
+                with os.scandir(base) as entries:
+                    nums = sum(1 for m in entries if m.is_dir(follow_symlinks=False))
             except OSError:
                 pass
-        self.nhan_tam.setText(tr("set_temp_usage", goc, so, tong / 2**20))
+        self.temp_label.setText(tr("set_temp_usage", base, nums, total / 2**20))
 
-    def _don_tam(self):
-        so = cd.xoa_thu_muc_tam_cu(self._ch)
-        self._cap_nhat_tam()
-        InfoBar.success(tr("set_title"), tr("set_temp_cleaned", so), parent=self, position=InfoBarPosition.TOP)
+    def _clean_temp(self):
+        nums = transcribe.clean_old_temp_dirs(self._cfg)
+        self._update_temp()
+        InfoBar.success(tr("set_title"), tr("set_temp_cleaned", nums), parent=self, position=InfoBarPosition.TOP)
 
-    def _mo_tam(self):
-        goc = chh.thu_muc_tam_goc(self._ch)
-        os.makedirs(goc, exist_ok=True)
-        mo_bang_windows(goc)
+    def _open_temp(self):
+        base = config.temp_root(self._cfg)
+        os.makedirs(base, exist_ok=True)
+        open_with_windows(base)
 
-    def _cap_nhat_ffmpeg(self):
-        am_thanh_io.duong_dan_ffmpeg_tu_dat = self._ch.duong_dan_ffmpeg
+    def _update_ffmpeg(self):
+        audio_io.custom_ffmpeg_path = self._cfg.ffmpeg_path
         try:
-            p = am_thanh_io.tim_ffmpeg()
-            self.nhan_ffmpeg.setText(tr("set_ffmpeg_using", p))
-            self.nhan_ffmpeg.setTextColor("#8a8a8a", "#8a8a8a")
+            p = audio_io.find_ffmpeg()
+            self.ffmpeg_label.setText(tr("set_ffmpeg_using", p))
+            self.ffmpeg_label.setTextColor("#8a8a8a", "#8a8a8a")
         except RuntimeError as e:
-            self.nhan_ffmpeg.setText(str(e))
-            self.nhan_ffmpeg.setTextColor(*MAU_LOI)
+            self.ffmpeg_label.setText(str(e))
+            self.ffmpeg_label.setTextColor(*ERROR_COLOR)
 
-    def _cap_nhat_thong_tin(self):
-        def co(p):
+    def _update_info(self):
+        def size(p):
             return "✔" if os.path.exists(p) else "✘"
 
-        self.nhan_phien_ban.setText("\n".join([
-            f"Guzz {PHIEN_BAN} · Python {sys.version.split()[0]} · PySide6 {PYSIDE_VERSION}",
+        self.version_label.setText("\n".join([
+            f"Guzz {VERSION} · Python {sys.version.split()[0]} · PySide6 {PYSIDE_VERSION}",
             tr("set_about_data", DATA_DIR),
-            tr("set_about_chung", DIR_CHUNG),
-            tr("set_about_runtime", RUNTIME_DIR, co(os.path.join(RUNTIME_DIR, "python", "python.exe")),
-               co(PYTHON_NGUOI_NOI), co(FFMPEG_CUC_BO)),
+            tr("set_about_chung", SHARED_DIR),
+            tr("set_about_runtime", RUNTIME_DIR, size(os.path.join(RUNTIME_DIR, "python", "python.exe")),
+               size(DIARIZATION_PYTHON), size(LOCAL_FFMPEG)),
         ]))
 
-    def _khoi_phuc_mac_dinh(self):
-        hop = MessageBox(tr("set_reset_title"), tr("set_reset_body"), self.window())
-        hop.yesButton.setText(tr("set_btn_reset"))
-        hop.cancelButton.setText(tr("common_cancel"))
-        if not hop.exec():
+    def _restore_defaults(self):
+        valid = MessageBox(tr("set_reset_title"), tr("set_reset_body"), self.window())
+        valid.yesButton.setText(tr("set_btn_reset"))
+        valid.cancelButton.setText(tr("common_cancel"))
+        if not valid.exec():
             return
         try:
-            du_phong = CONFIG_PATH + datetime.now().strftime(".%Y%m%d_%H%M%S.bak")
+            backup = CONFIG_PATH + datetime.now().strftime(".%Y%m%d_%H%M%S.bak")
             if os.path.exists(CONFIG_PATH):
-                shutil.copyfile(CONFIG_PATH, du_phong)
-            shutil.copyfile(CONFIG_MAU, CONFIG_PATH)
-            dam_bao_du_lieu()
+                shutil.copyfile(CONFIG_PATH, backup)
+            shutil.copyfile(DEFAULT_CONFIG_TEMPLATE, CONFIG_PATH)
+            ensure_data_dir()
         except OSError as e:
             InfoBar.error(tr("set_title"), str(e), parent=self, position=InfoBarPosition.TOP)
             return
-        self.can_khoi_dong_lai.emit()
+        self.restart_requested.emit()
 
     # ------------------------------------------------------------ ngon ngu
 
-    def _doi_ngon_ngu(self, _ma):
-        self.tieu_de.setText(tr("set_title"))
-        for the in self._cac_the:
-            the.doi_ngon_ngu()
-        for i, (v, _) in enumerate(self.hang_ty_le.cac_muc):
+    def _retranslate(self, _lang):
+        self.title.setText(tr("set_title"))
+        for card in self._cards:
+            card.retranslate()
+        for i, (v, _) in enumerate(self.scale_row.dir_entries):
             if v != "auto":
-                self.hang_ty_le.combo.setItemText(i, f"{float(v) * 100:.0f}%")
-        self.nut_mau_mac_dinh.setText(tr("common_restore_default"))
-        self.nut_don_tam.setText(tr("set_btn_clean_temp"))
-        self.nut_mo_tam.setText(tr("set_btn_open_temp"))
-        self.nut_mo_du_lieu.setText(tr("set_btn_open_data"))
-        self.nut_mo_config.setText(tr("set_btn_open_config"))
-        self.nut_khoi_dong_lai.setText(tr("set_btn_restart"))
-        self.nut_mac_dinh.setText(tr("set_btn_reset"))
-        self._xem_truoc_ten()
-        self._cap_nhat_tam()
-        self._cap_nhat_ffmpeg()
-        self._cap_nhat_thong_tin()
+                self.scale_row.combo.setItemText(i, f"{float(v) * 100:.0f}%")
+        self.btn_default_accent.setText(tr("common_restore_default"))
+        self.btn_clean_temp.setText(tr("set_btn_clean_temp"))
+        self.btn_open_temp.setText(tr("set_btn_open_temp"))
+        self.btn_open_data.setText(tr("set_btn_open_data"))
+        self.btn_open_config.setText(tr("set_btn_open_config"))
+        self.btn_restart.setText(tr("set_btn_restart"))
+        self.btn_reset.setText(tr("set_btn_reset"))
+        self._update_filename_preview()
+        self._update_temp()
+        self._update_ffmpeg()
+        self._update_info()

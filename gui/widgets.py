@@ -17,235 +17,235 @@ from qfluentwidgets import (
 
 from i18n import tr
 
-MAU_GOI_Y = "#8a8a8a"
-MAU_LOI = ("#c42b1c", "#ff99a4")
-MAU_TOT = ("#0f7b0f", "#6ccb5f")
+HINT_COLOR = "#8a8a8a"
+ERROR_COLOR = ("#c42b1c", "#ff99a4")
+SUCCESS_COLOR = ("#0f7b0f", "#6ccb5f")
 
 
-def dich_cong_tac(switch: SwitchButton):
+def translate_switch(switch: SwitchButton):
     """SwitchButton mac dinh ghi "On/Off" bang tieng Anh."""
     switch.setOnText(tr("common_on"))
     switch.setOffText(tr("common_off"))
 
 
-def chu_goi_y(key: str, parent=None, *tham_so) -> CaptionLabel:
-    nhan = CaptionLabel(tr(key, *tham_so) if key else "", parent)
-    nhan.setWordWrap(True)
-    nhan.setTextColor(MAU_GOI_Y, MAU_GOI_Y)
-    return nhan
+def hint_label(key: str, parent=None, *params) -> CaptionLabel:
+    label = CaptionLabel(tr(key, *params) if key else "", parent)
+    label.setWordWrap(True)
+    label.setTextColor(HINT_COLOR, HINT_COLOR)
+    return label
 
 
-def bool_txt(gia_tri: bool) -> str:
-    return "true" if gia_tri else "false"
+def bool_txt(value: bool) -> str:
+    return "true" if value else "false"
 
 
-def mo_bang_windows(duong_dan: str):
-    if duong_dan and os.path.exists(duong_dan):
-        os.startfile(duong_dan)
+def open_with_windows(path: str):
+    if path and os.path.exists(path):
+        os.startfile(path)
 
 
-def mo_thu_muc_chua(duong_dan: str):
+def open_containing_folder(path: str):
     """Mo Explorer va chon san file (neu con)."""
     import subprocess
-    if duong_dan and os.path.isfile(duong_dan):
-        subprocess.Popen(["explorer", "/select,", os.path.normpath(duong_dan)])
-    elif duong_dan:
-        thu_muc = duong_dan if os.path.isdir(duong_dan) else os.path.dirname(duong_dan)
-        if os.path.isdir(thu_muc):
-            os.startfile(thu_muc)
+    if path and os.path.isfile(path):
+        subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+    elif path:
+        folder = path if os.path.isdir(path) else os.path.dirname(path)
+        if os.path.isdir(folder):
+            os.startfile(folder)
 
 
-class Hang(QFrame):
+class SettingRow(QFrame):
     """Nhan co do rong co dinh ben trai, o nhap ben phai."""
 
-    def __init__(self, nhan_key: str, o_nhap: QWidget, parent=None, gian=False, rong_nhan=300):
+    def __init__(self, label_key: str, input_widget: QWidget, parent=None, stretch=False, label_width=300):
         super().__init__(parent)
-        self.nhan_key = nhan_key
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 4, 0, 4)
-        self.nhan = CaptionLabel(tr(nhan_key), self)
-        self.nhan.setFixedWidth(rong_nhan)
-        self.nhan.setWordWrap(True)
-        self.o_nhap = o_nhap
-        o_nhap.setParent(self)
-        lay.addWidget(self.nhan)
-        lay.addWidget(o_nhap, 1 if gian else 0)
-        if not gian:
-            lay.addStretch(1)
+        self.label_key = label_key
+        box = QHBoxLayout(self)
+        box.setContentsMargins(0, 4, 0, 4)
+        self.label = CaptionLabel(tr(label_key), self)
+        self.label.setFixedWidth(label_width)
+        self.label.setWordWrap(True)
+        self.input_widget = input_widget
+        input_widget.setParent(self)
+        box.addWidget(self.label)
+        box.addWidget(input_widget, 1 if stretch else 0)
+        if not stretch:
+            box.addStretch(1)
 
-    def doi_ngon_ngu(self):
-        self.nhan.setText(tr(self.nhan_key))
+    def retranslate(self):
+        self.label.setText(tr(self.label_key))
 
 
-class HangSwitch(QFrame):
+class SwitchRow(QFrame):
     """Cong tac o ben phai, goi y (tuy chon) mau xam ben duoi."""
 
-    def __init__(self, nhan_key: str, goi_y_key: str | None = None, parent=None):
+    def __init__(self, label_key: str, hint_key: str | None = None, parent=None):
         super().__init__(parent)
-        self.nhan_key = nhan_key
-        self.goi_y_key = goi_y_key
-        self._tham_so_goi_y = ()
+        self.label_key = label_key
+        self.hint_key = hint_key
+        self._hint_args = ()
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 6, 0, 6)
-        hang = QHBoxLayout()
-        self.nhan = CaptionLabel(tr(nhan_key), self)
-        self.nhan.setWordWrap(True)
+        row = QHBoxLayout()
+        self.label = CaptionLabel(tr(label_key), self)
+        self.label.setWordWrap(True)
         self.switch = SwitchButton(self)
-        dich_cong_tac(self.switch)
-        hang.addWidget(self.nhan, 1)
-        hang.addWidget(self.switch)
-        root.addLayout(hang)
-        self.goi_y = chu_goi_y(goi_y_key, self) if goi_y_key else None
-        if self.goi_y:
-            root.addWidget(self.goi_y)
+        translate_switch(self.switch)
+        row.addWidget(self.label, 1)
+        row.addWidget(self.switch)
+        root.addLayout(row)
+        self.hint = hint_label(hint_key, self) if hint_key else None
+        if self.hint:
+            root.addWidget(self.hint)
 
-    def doi_ngon_ngu(self):
-        self.nhan.setText(tr(self.nhan_key))
-        dich_cong_tac(self.switch)
-        if self.goi_y:
-            self.goi_y.setText(tr(self.goi_y_key, *self._tham_so_goi_y))
+    def retranslate(self):
+        self.label.setText(tr(self.label_key))
+        translate_switch(self.switch)
+        if self.hint:
+            self.hint.setText(tr(self.hint_key, *self._hint_args))
 
 
-class HangCombo(Hang):
+class ComboRow(SettingRow):
     """
-    ComboBox co danh sach (gia_tri trong config, key dich). gia_tri() tra ve gia
+    ComboBox co danh sach (value trong config, key dich). value() tra ve gia
     tri config; doi ngon ngu thi dich lai chu ma khong mat lua chon.
     """
 
-    doi = Signal(str)
+    changed = Signal(str)
 
-    def __init__(self, nhan_key: str, cac_muc: list[tuple[str, str]], parent=None, rong=240):
+    def __init__(self, label_key: str, dir_entries: list[tuple[str, str]], parent=None, width=240):
         combo = ComboBox()
-        combo.setMinimumWidth(rong)
-        super().__init__(nhan_key, combo, parent)
+        combo.setMinimumWidth(width)
+        super().__init__(label_key, combo, parent)
         self.combo = combo
-        self.cac_muc = list(cac_muc)
-        self._dich_muc()
-        self.combo.currentIndexChanged.connect(lambda i: self.doi.emit(self.gia_tri()))
+        self.dir_entries = list(dir_entries)
+        self._translate_items()
+        self.combo.currentIndexChanged.connect(lambda i: self.changed.emit(self.value()))
 
-    def _dich_muc(self):
-        chi_so = self.combo.currentIndex()
+    def _translate_items(self):
+        index = self.combo.currentIndex()
         self.combo.blockSignals(True)
         self.combo.clear()
-        self.combo.addItems([tr(k) if k else v for v, k in self.cac_muc])
-        self.combo.setCurrentIndex(max(0, chi_so))
+        self.combo.addItems([tr(k) if k else v for v, k in self.dir_entries])
+        self.combo.setCurrentIndex(max(0, index))
         self.combo.blockSignals(False)
 
-    def gia_tri(self) -> str:
+    def value(self) -> str:
         i = self.combo.currentIndex()
-        return self.cac_muc[i][0] if 0 <= i < len(self.cac_muc) else ""
+        return self.dir_entries[i][0] if 0 <= i < len(self.dir_entries) else ""
 
-    def dat(self, gia_tri: str):
-        for i, (v, _) in enumerate(self.cac_muc):
-            if v == gia_tri:
+    def select(self, value: str):
+        for i, (v, _) in enumerate(self.dir_entries):
+            if v == value:
                 self.combo.setCurrentIndex(i)
                 return
         self.combo.setCurrentIndex(0)
 
-    def doi_ngon_ngu(self):
-        super().doi_ngon_ngu()
-        self._dich_muc()
+    def retranslate(self):
+        super().retranslate()
+        self._translate_items()
 
 
-class HangDuongDan(QFrame):
+class PathRow(QFrame):
     """Nhan + o duong dan + nut Chon. kieu: 'thu_muc' hoac bo loc file ('python.exe (python.exe)')."""
 
-    da_sua = Signal(str)
+    edited = Signal(str)
 
-    def __init__(self, nhan_key: str, parent=None, kieu: str = "thu_muc", goi_y_o_key: str | None = None,
-                 rong_nhan=300):
+    def __init__(self, label_key: str, parent=None, kind: str = "thu_muc", placeholder_key: str | None = None,
+                 label_width=300):
         super().__init__(parent)
-        self.nhan_key = nhan_key
-        self.kieu = kieu
-        self.goi_y_o_key = goi_y_o_key
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 4, 0, 4)
-        self.nhan = CaptionLabel(tr(nhan_key), self)
-        self.nhan.setFixedWidth(rong_nhan)
-        self.nhan.setWordWrap(True)
-        self.o = LineEdit(self)
-        self.o.setClearButtonEnabled(True)
-        if goi_y_o_key:
-            self.o.setPlaceholderText(tr(goi_y_o_key))
-        self.o.editingFinished.connect(lambda: self.da_sua.emit(self.o.text().strip()))
-        self.nut = PushButton(FluentIcon.FOLDER, tr("common_browse"), self)
-        self.nut.clicked.connect(self._chon)
-        lay.addWidget(self.nhan)
-        lay.addWidget(self.o, 1)
-        lay.addWidget(self.nut)
+        self.label_key = label_key
+        self.kind = kind
+        self.placeholder_key = placeholder_key
+        box = QHBoxLayout(self)
+        box.setContentsMargins(0, 4, 0, 4)
+        self.label = CaptionLabel(tr(label_key), self)
+        self.label.setFixedWidth(label_width)
+        self.label.setWordWrap(True)
+        self.field = LineEdit(self)
+        self.field.setClearButtonEnabled(True)
+        if placeholder_key:
+            self.field.setPlaceholderText(tr(placeholder_key))
+        self.field.editingFinished.connect(lambda: self.edited.emit(self.field.text().strip()))
+        self.button = PushButton(FluentIcon.FOLDER, tr("common_browse"), self)
+        self.button.clicked.connect(self._choice)
+        box.addWidget(self.label)
+        box.addWidget(self.field, 1)
+        box.addWidget(self.button)
 
-    def _chon(self):
-        hien_tai = os.path.expandvars(self.o.text().strip())
-        if self.kieu == "thu_muc":
-            chon = QFileDialog.getExistingDirectory(self, tr(self.nhan_key), hien_tai)
+    def _choice(self):
+        current = os.path.expandvars(self.field.text().strip())
+        if self.kind == "thu_muc":
+            selected = QFileDialog.getExistingDirectory(self, tr(self.label_key), current)
         else:
-            chon, _ = QFileDialog.getOpenFileName(self, tr(self.nhan_key), hien_tai, self.kieu)
-        if chon:
-            self.o.setText(os.path.normpath(chon))
-            self.da_sua.emit(self.o.text())
+            selected, _ = QFileDialog.getOpenFileName(self, tr(self.label_key), current, self.kind)
+        if selected:
+            self.field.setText(os.path.normpath(selected))
+            self.edited.emit(self.field.text())
 
     def text(self) -> str:
-        return self.o.text().strip()
+        return self.field.text().strip()
 
     def setText(self, s: str):
-        self.o.setText(s)
+        self.field.setText(s)
 
-    def doi_ngon_ngu(self):
-        self.nhan.setText(tr(self.nhan_key))
-        self.nut.setText(tr("common_browse"))
-        if self.goi_y_o_key:
-            self.o.setPlaceholderText(tr(self.goi_y_o_key))
+    def retranslate(self):
+        self.label.setText(tr(self.label_key))
+        self.button.setText(tr("common_browse"))
+        if self.placeholder_key:
+            self.field.setPlaceholderText(tr(self.placeholder_key))
 
 
-class TheNhom(CardWidget):
-    """The co tieu de dam va (tuy chon) goi y; them hang vao self.lay."""
+class GroupCard(CardWidget):
+    """The co tieu de dam va (tuy chon) goi y; them hang vao self.box."""
 
-    def __init__(self, tieu_de_key: str, goi_y_key: str | None = None, parent=None):
+    def __init__(self, title_key: str, hint_key: str | None = None, parent=None):
         super().__init__(parent)
-        self.tieu_de_key = tieu_de_key
-        self.lay = QVBoxLayout(self)
-        self.lay.setContentsMargins(20, 16, 20, 16)
-        self.lay.setSpacing(4)
-        self.nhan = StrongBodyLabel(tr(tieu_de_key), self)
-        self.lay.addWidget(self.nhan)
-        self.goi_y = chu_goi_y(goi_y_key, self) if goi_y_key else None
-        self.goi_y_key = goi_y_key
-        if self.goi_y:
-            self.lay.addWidget(self.goi_y)
-        self._con: list = []
+        self.title_key = title_key
+        self.box = QVBoxLayout(self)
+        self.box.setContentsMargins(20, 16, 20, 16)
+        self.box.setSpacing(4)
+        self.label = StrongBodyLabel(tr(title_key), self)
+        self.box.addWidget(self.label)
+        self.hint = hint_label(hint_key, self) if hint_key else None
+        self.hint_key = hint_key
+        if self.hint:
+            self.box.addWidget(self.hint)
+        self._children: list = []
 
-    def them(self, *widget):
+    def add(self, *widget):
         for w in widget:
-            self.lay.addWidget(w)
-            if hasattr(w, "doi_ngon_ngu"):
-                self._con.append(w)
+            self.box.addWidget(w)
+            if hasattr(w, "retranslate"):
+                self._children.append(w)
         return widget[0] if len(widget) == 1 else widget
 
-    def doi_ngon_ngu(self):
-        self.nhan.setText(tr(self.tieu_de_key))
-        if self.goi_y:
-            self.goi_y.setText(tr(self.goi_y_key))
-        for w in self._con:
-            w.doi_ngon_ngu()
+    def retranslate(self):
+        self.label.setText(tr(self.title_key))
+        if self.hint:
+            self.hint.setText(tr(self.hint_key))
+        for w in self._children:
+            w.retranslate()
 
 
-class TrangCuon(QWidget):
+class ScrollPage(QWidget):
     """Trang co thanh cuon doc; them noi dung vao self.root."""
 
-    def __init__(self, ten_doi_tuong: str, parent=None):
+    def __init__(self, object_name: str, parent=None):
         super().__init__(parent)
-        self.setObjectName(ten_doi_tuong)
-        ngoai = QVBoxLayout(self)
-        ngoai.setContentsMargins(0, 0, 0, 0)
-        cuon = SingleDirectionScrollArea(self, orient=Qt.Vertical)
-        cuon.setWidgetResizable(True)
-        cuon.setStyleSheet("QScrollArea{background: transparent; border: none}")
-        self.khung = QWidget(cuon)
-        self.khung.setObjectName(ten_doi_tuong + "ScrollView")
-        self.khung.setStyleSheet(f"#{ten_doi_tuong}ScrollView{{background: transparent}}")
-        cuon.setWidget(self.khung)
-        ngoai.addWidget(cuon)
+        self.setObjectName(object_name)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = SingleDirectionScrollArea(self, orient=Qt.Vertical)
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea{background: transparent; border: none}")
+        self.frame = QWidget(scroll)
+        self.frame.setObjectName(object_name + "ScrollView")
+        self.frame.setStyleSheet(f"#{object_name}ScrollView{{background: transparent}}")
+        scroll.setWidget(self.frame)
+        outer.addWidget(scroll)
 
-        self.root = QVBoxLayout(self.khung)
+        self.root = QVBoxLayout(self.frame)
         self.root.setContentsMargins(28, 24, 28, 24)
         self.root.setSpacing(12)

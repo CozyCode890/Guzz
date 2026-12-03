@@ -7,127 +7,127 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import ComboBox, FluentIcon, PlainTextEdit, PushButton, SearchLineEdit, TitleLabel
 
-import cau_hinh as chh
-from i18n import bo_dich, tr
+import config
+from i18n import translator, tr
 from log_bridge import QtLogHandler
-from paths import CONFIG_PATH, duong_dan_nhat_ky
-from su_kien import su_kien
-from widgets import mo_bang_windows, mo_thu_muc_chua
+from paths import CONFIG_PATH, log_path
+from events import events
+from widgets import open_with_windows, open_containing_folder
 
-SO_DONG_GIU = 3000       # so dong nhat ky giu lai trong bo nho (va tren man hinh)
-SO_DONG_CAT_CON = 2000   # cat bot thi con lai bay nhieu
+MAX_LINES = 3000       # so dong nhat ky giu lai trong bo nho (va tren man hinh)
+LINES_AFTER_TRIM = 2000   # cat bot thi con lai bay nhieu
 
-_MUC = [(0, "logs_level_all"), (logging.WARNING, "logs_level_warning"), (logging.ERROR, "logs_level_error")]
-_TEN_MUC = {"WARNING": logging.WARNING, "ERROR": logging.ERROR, "CRITICAL": logging.CRITICAL}
-
-
-def _muc_cua_dong(dong: str) -> int:
-    phan = dong.split("|")
-    return _TEN_MUC.get(phan[1].strip(), logging.INFO) if len(phan) > 2 else logging.INFO
+_LEVELS = [(0, "logs_level_all"), (logging.WARNING, "logs_level_warning"), (logging.ERROR, "logs_level_error")]
+_LEVEL_NAMES = {"WARNING": logging.WARNING, "ERROR": logging.ERROR, "CRITICAL": logging.CRITICAL}
 
 
-class TrangNhatKy(QWidget):
+def _line_level(line: str) -> int:
+    parts = line.split("|")
+    return _LEVEL_NAMES.get(parts[1].strip(), logging.INFO) if len(parts) > 2 else logging.INFO
+
+
+class LogsPage(QWidget):
     def __init__(self, log_handler: QtLogHandler, parent=None):
         super().__init__(parent)
         self.setObjectName("logsInterface")
-        self._duong_dan_log = None
+        self._log_path = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 24, 28, 24)
         root.setSpacing(10)
 
-        self.tieu_de = TitleLabel(tr("logs_title"), self)
-        root.addWidget(self.tieu_de)
+        self.title = TitleLabel(tr("logs_title"), self)
+        root.addWidget(self.title)
 
-        hang_tim = QHBoxLayout()
-        self.o_tim = SearchLineEdit(self)
-        self.o_tim.setPlaceholderText(tr("logs_search_placeholder"))
+        search_row = QHBoxLayout()
+        self.search_edit = SearchLineEdit(self)
+        self.search_edit.setPlaceholderText(tr("logs_search_placeholder"))
         # Cho go xong hang moi loc lai: moi lan loc la dung lai ca khung vai nghin dong.
-        self._dong_ho_loc = QTimer(self)
-        self._dong_ho_loc.setSingleShot(True)
-        self._dong_ho_loc.setInterval(250)
-        self._dong_ho_loc.timeout.connect(self._ve_lai)
-        self.o_tim.textChanged.connect(lambda _: self._dong_ho_loc.start())
-        self.o_muc = ComboBox(self)
-        self.o_muc.addItems([tr(k) for _, k in _MUC])
-        self.o_muc.currentIndexChanged.connect(self._ve_lai)
-        self.nut_mo_file = PushButton(FluentIcon.DOCUMENT, tr("logs_btn_open_file"), self)
-        self.nut_mo_file.clicked.connect(lambda: mo_bang_windows(self._duong_dan_log))
-        self.nut_mo_thu_muc = PushButton(FluentIcon.FOLDER, tr("logs_btn_open_folder"), self)
-        self.nut_mo_thu_muc.clicked.connect(lambda: mo_thu_muc_chua(self._duong_dan_log))
-        self.nut_xoa_man_hinh = PushButton(FluentIcon.BROOM, tr("logs_btn_clear_view"), self)
-        self.nut_xoa_man_hinh.clicked.connect(self._xoa_man_hinh)
-        hang_tim.addWidget(self.o_tim, 1)
-        hang_tim.addWidget(self.o_muc)
-        hang_tim.addWidget(self.nut_mo_file)
-        hang_tim.addWidget(self.nut_mo_thu_muc)
-        hang_tim.addWidget(self.nut_xoa_man_hinh)
-        root.addLayout(hang_tim)
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(250)
+        self._filter_timer.timeout.connect(self._repaint)
+        self.search_edit.textChanged.connect(lambda _: self._filter_timer.start())
+        self.level_combo = ComboBox(self)
+        self.level_combo.addItems([tr(k) for _, k in _LEVELS])
+        self.level_combo.currentIndexChanged.connect(self._repaint)
+        self.btn_open_file = PushButton(FluentIcon.DOCUMENT, tr("logs_btn_open_file"), self)
+        self.btn_open_file.clicked.connect(lambda: open_with_windows(self._log_path))
+        self.btn_open_folder = PushButton(FluentIcon.FOLDER, tr("logs_btn_open_folder"), self)
+        self.btn_open_folder.clicked.connect(lambda: open_containing_folder(self._log_path))
+        self.btn_clear_view = PushButton(FluentIcon.BROOM, tr("logs_btn_clear_view"), self)
+        self.btn_clear_view.clicked.connect(self._clear_view)
+        search_row.addWidget(self.search_edit, 1)
+        search_row.addWidget(self.level_combo)
+        search_row.addWidget(self.btn_open_file)
+        search_row.addWidget(self.btn_open_folder)
+        search_row.addWidget(self.btn_clear_view)
+        root.addLayout(search_row)
 
-        self.khung = PlainTextEdit(self)
-        self.khung.setReadOnly(True)
-        self.khung.setLineWrapMode(PlainTextEdit.LineWrapMode.NoWrap)
-        # Chan so dong: _them_dong cu noi them mai, chay DEBUG vai tieng la khung nay
-        # om hang tram nghin dong roi cham dan, trong khi _dong_goc chi giu 3000.
-        self.khung.setMaximumBlockCount(SO_DONG_GIU + 100)
-        root.addWidget(self.khung, 1)
+        self.frame = PlainTextEdit(self)
+        self.frame.setReadOnly(True)
+        self.frame.setLineWrapMode(PlainTextEdit.LineWrapMode.NoWrap)
+        # Chan so dong: _add_row cu noi them mai, chay DEBUG vai tieng la khung nay
+        # om hang tram nghin dong roi cham dan, trong khi _all_lines chi giu 3000.
+        self.frame.setMaximumBlockCount(MAX_LINES + 100)
+        root.addWidget(self.frame, 1)
 
-        self._dong_goc: list[tuple[str, int]] = []
-        log_handler.dong_moi.connect(self._them_dong)
-        bo_dich.doi_ngon_ngu.connect(self._doi_ngon_ngu)
-        su_kien.co_nhat_ky_doi.connect(self._dat_co_chu)
-        self._nap_file_log()
+        self._all_lines: list[tuple[str, int]] = []
+        log_handler.new_line.connect(self._add_row)
+        translator.retranslate.connect(self._retranslate)
+        events.log_font_size_changed.connect(self._set_font_size)
+        self._load_log_file()
 
-    def _nap_file_log(self):
+    def _load_log_file(self):
         try:
-            ch = chh.doc_cau_hinh(CONFIG_PATH)
+            cfg = config.load_config(CONFIG_PATH)
         except Exception:
-            ch = chh.CauHinh()
-        self._duong_dan_log = duong_dan_nhat_ky(ch.file_log)
-        self._dat_co_chu(ch.co_chu_nhat_ky)
-        if os.path.exists(self._duong_dan_log):
+            cfg = config.Config()
+        self._log_path = log_path(cfg.log_file)
+        self._set_font_size(cfg.log_font_size)
+        if os.path.exists(self._log_path):
             try:
-                with open(self._duong_dan_log, "r", encoding="utf-8", errors="replace") as f:
-                    dong = f.readlines()[-1000:]
-                self._dong_goc = [(d.rstrip("\n"), _muc_cua_dong(d)) for d in dong]
+                with open(self._log_path, "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.readlines()[-1000:]
+                self._all_lines = [(d.rstrip("\n"), _line_level(d)) for d in lines]
             except OSError:
-                self._dong_goc = []
-        self._ve_lai()
+                self._all_lines = []
+        self._repaint()
 
-    def _dat_co_chu(self, co: int):
-        f = self.khung.font()
+    def _set_font_size(self, size: int):
+        f = self.frame.font()
         f.setFamilies(["Cascadia Mono", "Consolas"])
-        f.setPixelSize(co)
-        self.khung.setFont(f)
+        f.setPixelSize(size)
+        self.frame.setFont(f)
 
-    def _hien(self, dong: str, muc: int) -> bool:
-        loc = self.o_tim.text().strip().lower()
-        return muc >= _MUC[max(0, self.o_muc.currentIndex())][0] and (not loc or loc in dong.lower())
+    def _is_shown(self, lines: str, section: int) -> bool:
+        query = self.search_edit.text().strip().lower()
+        return section >= _LEVELS[max(0, self.level_combo.currentIndex())][0] and (not query or query in lines.lower())
 
-    def _them_dong(self, dong: str, muc: int):
-        self._dong_goc.append((dong, muc))
-        if len(self._dong_goc) > SO_DONG_GIU:
-            self._dong_goc = self._dong_goc[-SO_DONG_CAT_CON:]
-        if self._hien(dong, muc):
-            self.khung.appendPlainText(dong)
+    def _add_row(self, lines: str, section: int):
+        self._all_lines.append((lines, section))
+        if len(self._all_lines) > MAX_LINES:
+            self._all_lines = self._all_lines[-LINES_AFTER_TRIM:]
+        if self._is_shown(lines, section):
+            self.frame.appendPlainText(lines)
 
-    def _ve_lai(self, *_):
-        self.khung.setPlainText("\n".join(d for d, m in self._dong_goc if self._hien(d, m)))
-        self.khung.verticalScrollBar().setValue(self.khung.verticalScrollBar().maximum())
+    def _repaint(self, *_):
+        self.frame.setPlainText("\n".join(d for d, m in self._all_lines if self._is_shown(d, m)))
+        self.frame.verticalScrollBar().setValue(self.frame.verticalScrollBar().maximum())
 
-    def _xoa_man_hinh(self):
-        self._dong_goc = []
-        self.khung.clear()
+    def _clear_view(self):
+        self._all_lines = []
+        self.frame.clear()
 
-    def _doi_ngon_ngu(self, _ma):
-        self.tieu_de.setText(tr("logs_title"))
-        self.o_tim.setPlaceholderText(tr("logs_search_placeholder"))
-        i = self.o_muc.currentIndex()
-        self.o_muc.blockSignals(True)
-        self.o_muc.clear()
-        self.o_muc.addItems([tr(k) for _, k in _MUC])
-        self.o_muc.setCurrentIndex(max(0, i))
-        self.o_muc.blockSignals(False)
-        self.nut_mo_file.setText(tr("logs_btn_open_file"))
-        self.nut_mo_thu_muc.setText(tr("logs_btn_open_folder"))
-        self.nut_xoa_man_hinh.setText(tr("logs_btn_clear_view"))
+    def _retranslate(self, _lang):
+        self.title.setText(tr("logs_title"))
+        self.search_edit.setPlaceholderText(tr("logs_search_placeholder"))
+        i = self.level_combo.currentIndex()
+        self.level_combo.blockSignals(True)
+        self.level_combo.clear()
+        self.level_combo.addItems([tr(k) for _, k in _LEVELS])
+        self.level_combo.setCurrentIndex(max(0, i))
+        self.level_combo.blockSignals(False)
+        self.btn_open_file.setText(tr("logs_btn_open_file"))
+        self.btn_open_folder.setText(tr("logs_btn_open_folder"))
+        self.btn_clear_view.setText(tr("logs_btn_clear_view"))

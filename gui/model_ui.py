@@ -11,73 +11,76 @@ import time
 
 from qfluentwidgets import FluentIcon
 
-import cau_hinh as chh
-import han_muc
+import config
+import quota
 from i18n import tr
 
-MODEL_GOI_Y = ["gemini-3.5-transcribe", "gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
-CAC_CACH = [(chh.NN_PYANNOTE, "nn_mode_pyannote"), (chh.NN_GEMINI, "nn_mode_gemini"), (chh.NN_KET_HOP, "nn_mode_hybrid")]
-_KEY_CACH = dict(CAC_CACH)
+SUGGESTED_MODELS = ["gemini-3.5-transcribe", "gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
+DIARIZATION_MODES = [(config.METHOD_PYANNOTE, "nn_mode_pyannote"), (config.METHOD_GEMINI, "nn_mode_gemini"),
+                     (config.METHOD_HYBRID, "nn_mode_hybrid")]
+_MODE_KEYS = dict(DIARIZATION_MODES)
 
 
-def ten_cach(cach: str) -> str:
-    return tr(_KEY_CACH.get(cach, cach))
+def mode_name(method: str) -> str:
+    return tr(_MODE_KEYS.get(method, method))
 
 
-def kieu_model(model: str) -> str:
-    return tr("model_kind_transcribe" if chh.la_model_go_chu(model) else "model_kind_general")
+def model_kind(model: str) -> str:
+    return tr("model_kind_transcribe" if config.is_transcribe_model(model) else "model_kind_general")
 
 
-def goi_y_rang_buoc(model: str) -> str:
-    return tr("rb_transcribe" if chh.la_model_go_chu(model) else "rb_general")
+def constraint_hint(model: str) -> str:
+    return tr("rb_transcribe" if config.is_transcribe_model(model) else "rb_general")
 
 
-def cac_model_biet(ch: chh.CauHinh | None = None, them=()) -> list[str]:
-    ds = list(MODEL_GOI_Y)
-    if ch is not None:
-        ds += [ch.model, *ch.model_du_phong, *ch.han_muc_model]
-    ds += han_muc.so_theo_doi().cac_model()
-    ds += list(them)
-    return list(dict.fromkeys(m.strip() for m in ds if m and m.strip()))
+def known_models(cfg: config.Config | None = None, extra=()) -> list[str]:
+    items = list(SUGGESTED_MODELS)
+    if cfg is not None:
+        items += [cfg.model, *cfg.fallback_models, *cfg.model_quotas]
+    items += quota.tracker().models()
+    items += list(extra)
+    return list(dict.fromkeys(m.strip() for m in items if m and m.strip()))
 
 
-def ly_do_khoa(ly_do: str) -> str:
-    return tr("use_reason_" + ly_do) if ly_do else ""
+def lock_reason_text(reason: str) -> str:
+    return tr("use_reason_" + reason) if reason else ""
 
 
-def mo_ta_khoa(model: str) -> str | None:
+def describe_lock(model: str) -> str | None:
     """'khoa toi 14:00 (con 3:12:05) — het han muc trong ngay', None neu model khong bi khoa."""
-    khoa, den, ly_do, _ = han_muc.so_theo_doi().trang_thai_khoa(model)
-    if not khoa:
+    locked, until, reason, _ = quota.tracker().lock_status(model)
+    if not locked:
         return None
-    if den is None:
-        return tr("model_locked_manual", ly_do_khoa(ly_do))
-    bay_gio = time.time()
-    return tr("model_locked_until", han_muc.gio_may(den, bay_gio), han_muc.dem_nguoc(den - bay_gio), ly_do_khoa(ly_do))
+    if until is None:
+        return tr("model_locked_manual", lock_reason_text(reason))
+    now = time.time()
+    return tr("model_locked_until", quota.format_local_time(until, now), quota.format_countdown(until - now),
+              lock_reason_text(reason))
 
 
-def dien_combo_model(combo, cac_model: list[str], chon: str, sua_duoc: bool = False):
+def fill_model_combo(combo, models: list[str], selected: str, editable: bool = False):
     """
     Dien lai combo model, giu model dang chon. Model dang khoa bi mo, khong bam chon duoc.
-    sua_duoc (EditableComboBox): chu cua muc chinh la ten model, danh dau khoa bang icon.
+    editable (EditableComboBox): chu cua muc chinh la ten model, danh dau khoa bang icon.
     Khong sua duoc (ComboBox): them "🔒 14:00" sau ten, ten model nam trong userData.
     """
-    so = han_muc.so_theo_doi()
-    if chon and chon not in cac_model:
-        cac_model = [chon, *cac_model]
+    tracker = quota.tracker()
+    if selected and selected not in models:
+        models = [selected, *models]
     combo.blockSignals(True)
     combo.clear()
-    for m in cac_model:
-        khoa, den, _, _ = so.trang_thai_khoa(m)
-        if sua_duoc:
-            combo.addItem(m, FluentIcon.CANCEL if khoa else None, m)
+    for m in models:
+        locked, until, _, _ = tracker.lock_status(m)
+        if editable:
+            combo.addItem(m, FluentIcon.CANCEL if locked else None, m)
         else:
-            chu = m + (f"  🔒 {han_muc.gio_may(den) if den else tr('model_locked_short')}" if khoa else "")
-            combo.addItem(chu, userData=m)
-        combo.setItemEnabled(combo.count() - 1, not khoa)
-    if sua_duoc:
-        combo.setText(chon)
+            text = m + (f"  🔒 {quota.format_local_time(until) if until else tr('model_locked_short')}"
+                        if locked else "")
+            combo.addItem(text, userData=m)
+        combo.setItemEnabled(combo.count() - 1, not locked)
+    if editable:
+        combo.setText(selected)
     else:
-        i = combo.findData(chon)
+        i = combo.findData(selected)
         combo.setCurrentIndex(i if i is not None and i >= 0 else 0)
     combo.blockSignals(False)

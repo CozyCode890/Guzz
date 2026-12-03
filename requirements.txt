@@ -1,4 +1,4 @@
-# Thu vien cua app, cai vao runtime\python bang "pip install --no-deps -r" (cai_dat.ps1 tu lam).
+# Thu vien cua app, cai vao runtime\python bang "pip install --no-deps -r" (install.ps1 tu lam).
 # Danh sach DAY DU va ghim phien ban da chay thu, de ban cai dat sau nay dung lai y het.
 # Co y KHONG cai:
 #   PySide6 / PySide6-Addons (~550 MB: WebEngine, Multimedia...): app chi dung QtCore, QtGui,

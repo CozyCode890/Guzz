@@ -9,7 +9,7 @@ Lay tu GoogleAITranscribe, them:
 Moi doan audio di qua 3 buoc:
     (1) Files API        : POST /upload/v1beta/files (resumable: start roi upload, finalize)
     (2) Interactions API : POST /v1beta/interactions voi audio (+ file kem) vua tai len
-    (3) Files API        : DELETE /v1beta/files/... (neu bat xoa_file_tren_server)
+    (3) Files API        : DELETE /v1beta/files/... (neu bat delete_remote_file)
 
 Hai kieu model:
     *-transcribe (vd gemini-3.5-transcribe): chi nhan audio + transcription_config
@@ -18,15 +18,15 @@ Hai kieu model:
         buoc verbatim va khong dung duoc tu vung (Google tra 400).
     model da nang (vd gemini-3.8-flash): gui prompt + audio (+ file van ban).
 
-Phan loai loi (LoiGoogleAI.loai):
-    LOI_TAM_THOI : mang, 408                   -> thu lai, het so lan thi bao file loi
-    LOI_QUA_TAI  : 5xx (high demand...)        -> thu lai, roi doi model du phong (chuyen_doi.py)
-    LOI_HAN_MUC  : 429 RESOURCE_EXHAUSTED      -> han muc phut: cho roi thu lai; han muc ngay: khong
+Phan loai loi (GoogleAIError.loai):
+    ERR_TEMPORARY : mang, 408                   -> thu lai, het so lan thi bao file loi
+    ERR_OVERLOAD  : 5xx (high demand...)        -> thu lai, roi doi model du phong (transcribe.py)
+    ERR_QUOTA  : 429 RESOURCE_EXHAUSTED      -> han muc phut: cho roi thu lai; han muc ngay: khong
                                                   thu lai, khoa model toi luc Google tinh lai, doi model
-    LOI_BI_CHAN  : 400 "Input blocked" (bo loc) -> doi model du phong cho rieng doan do
-    LOI_MODEL    : 404 model khong ton tai      -> khoa model, doi model du phong
-    LOI_CAU_HINH : 400/401/403 khac            -> API key hay tham so sai; dung ca hang doi
-    LOI_KHAC     : model bao that bai...       -> file loi
+    ERR_BLOCKED  : 400 "Input blocked" (bo loc) -> doi model du phong cho rieng doan do
+    ERR_MODEL    : 404 model khong ton tai      -> khoa model, doi model du phong
+    ERR_CONFIG : 400/401/403 khac            -> API key hay tham so sai; dung ca hang doi
+    ERR_OTHER     : model bao that bai...       -> file loi
 
 API key KHONG nam trong config.txt. Thu tu tim:
     1. %LOCALAPPDATA%\\Guzz\\api_key.txt (trang Google AI cua app ghi vao day)
@@ -51,21 +51,21 @@ from dataclasses import dataclass
 
 log = logging.getLogger("Guzz")
 
-API_GOC = "https://generativelanguage.googleapis.com"
-PHIEN_BAN = "v1beta"
+API_ROOT = "https://generativelanguage.googleapis.com"
+VERSION = "v1beta"
 
-LOI_TAM_THOI = "tam_thoi"
-LOI_QUA_TAI = "qua_tai"
-LOI_HAN_MUC = "han_muc"
-LOI_BI_CHAN = "bi_chan"
-LOI_MODEL = "model"
-LOI_CAU_HINH = "cau_hinh"
-LOI_KHAC = "khac"
+ERR_TEMPORARY = "tam_thoi"
+ERR_OVERLOAD = "qua_tai"
+ERR_QUOTA = "han_muc"
+ERR_BLOCKED = "bi_chan"
+ERR_MODEL = "model"
+ERR_CONFIG = "cau_hinh"
+ERR_OTHER = "khac"
 
 # Loi rieng cua mot model: con model du phong thi doi sang model khac thay vi bao file loi.
-CAC_LOI_DOI_MODEL = (LOI_QUA_TAI, LOI_HAN_MUC, LOI_BI_CHAN, LOI_MODEL)
+MODEL_FALLBACK_ERRORS = (ERR_OVERLOAD, ERR_QUOTA, ERR_BLOCKED, ERR_MODEL)
 
-BIEN_MOI_TRUONG = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+ENV_API_KEYS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 
 _MIME = {
     ".flac": "audio/flac",
@@ -78,23 +78,23 @@ _MIME = {
     ".json": "application/json",
 }
 
-_CHO_TOI_DA_GIUA_HAI_LAN_THU = 300
+_MAX_RETRY_WAIT_SEC = 300
 
 
 @dataclass
-class ViPhamHanMuc:
+class QuotaViolation:
     """Mot dong "Quota exceeded for metric: ..., limit: 25, model: ..." trong loi 429."""
     metric: str = ""
-    gioi_han: int = 0
+    limit: int = 0
     model: str = ""
     quota_id: str = ""
 
     @property
-    def la_token(self) -> bool:
+    def is_token(self) -> bool:
         return "token" in (self.metric + " " + self.quota_id).lower()
 
     @property
-    def theo(self) -> str:
+    def unit(self) -> str:
         """'ngay' / 'phut' neu Google noi ro (quotaId ...PerDay... / ...PerMinute...), khong thi ''."""
         s = (self.quota_id + " " + self.metric).lower()
         if "perday" in s or "per_day" in s:
@@ -104,26 +104,26 @@ class ViPhamHanMuc:
         return ""
 
 
-class LoiGoogleAI(Exception):
-    def __init__(self, thong_bao: str, loai: str = LOI_KHAC, ma_http: int | None = None,
-                 cho_giay: float = 0.0, vi_pham: list[ViPhamHanMuc] | None = None,
-                 dung_hang_doi: bool | None = None):
-        super().__init__(thong_bao)
-        self.loai = loai
-        self.ma_http = ma_http
-        self.cho_giay = cho_giay
-        self.vi_pham = list(vi_pham or [])
-        # Loi 429 het han muc trong ngay (MayKhach doan ra): thu lai vo ich.
-        self.theo_ngay = False
+class GoogleAIError(Exception):
+    def __init__(self, message: str, kind: str = ERR_OTHER, http_status: int | None = None,
+                 retry_after: float = 0.0, violations: list[QuotaViolation] | None = None,
+                 stop_queue: bool | None = None):
+        super().__init__(message)
+        self.kind = kind
+        self.http_status = http_status
+        self.retry_after = retry_after
+        self.violations = list(violations or [])
+        # Loi 429 het han muc trong ngay (Client doan ra): thu lai vo ich.
+        self.is_daily = False
         # True = loi se lap lai o moi file (key sai, moi model deu khoa lau): dung ca hang doi.
-        self.dung_hang_doi = loai == LOI_CAU_HINH if dung_hang_doi is None else dung_hang_doi
+        self.stop_queue = kind == ERR_CONFIG if stop_queue is None else stop_queue
 
     @property
-    def thu_lai_duoc(self) -> bool:
-        return self.loai in (LOI_TAM_THOI, LOI_QUA_TAI) or (self.loai == LOI_HAN_MUC and not self.theo_ngay)
+    def is_retryable(self) -> bool:
+        return self.kind in (ERR_TEMPORARY, ERR_OVERLOAD) or (self.kind == ERR_QUOTA and not self.is_daily)
 
 
-class DaDung(Exception):
+class Stopped(Exception):
     """Nguoi dung bam Dung giua chung. Khong phai loi."""
 
 
@@ -131,20 +131,20 @@ class DaDung(Exception):
 #  API KEY
 # --------------------------------------------------------------------------
 
-def _thu_muc_ho_so(ten_app: str) -> str:
-    goc = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(goc, ten_app)
+def _profile_dir(app_name: str) -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, app_name)
 
 
-def duong_dan_file_api_key() -> str:
-    return os.path.join(_thu_muc_ho_so("Guzz"), "api_key.txt")
+def api_key_file_path() -> str:
+    return os.path.join(_profile_dir("Guzz"), "api_key.txt")
 
 
-def duong_dan_key_google_ai_transcribe() -> str:
-    return os.path.join(_thu_muc_ho_so("GoogleAITranscribe"), "api_key.txt")
+def google_ai_transcribe_key_path() -> str:
+    return os.path.join(_profile_dir("GoogleAITranscribe"), "api_key.txt")
 
 
-def _doc_file_key(p: str) -> str | None:
+def _read_key_file(p: str) -> str | None:
     try:
         with open(p, "r", encoding="utf-8") as f:
             return f.read().strip() or None
@@ -152,30 +152,30 @@ def _doc_file_key(p: str) -> str | None:
         return None
 
 
-def nguon_api_key() -> tuple[str | None, str | None]:
+def api_key_source() -> tuple[str | None, str | None]:
     """Tra ve (api_key, noi tim thay) hoac (None, None)."""
-    p = duong_dan_file_api_key()
-    key = _doc_file_key(p)
+    p = api_key_file_path()
+    key = _read_key_file(p)
     if key:
         return key, p
-    for bien in BIEN_MOI_TRUONG:
-        key = (os.environ.get(bien) or "").strip()
+    for var in ENV_API_KEYS:
+        key = (os.environ.get(var) or "").strip()
         if key:
-            return key, bien
-    p = duong_dan_key_google_ai_transcribe()
-    key = _doc_file_key(p)
+            return key, var
+    p = google_ai_transcribe_key_path()
+    key = _read_key_file(p)
     if key:
         return key, p
     return None, None
 
 
-def lay_api_key() -> str | None:
-    return nguon_api_key()[0]
+def get_api_key() -> str | None:
+    return api_key_source()[0]
 
 
-def luu_api_key(key: str):
+def save_api_key(key: str):
     """Ghi key vao file rieng trong ho so nguoi dung. Key rong = xoa file."""
-    p = duong_dan_file_api_key()
+    p = api_key_file_path()
     key = (key or "").strip()
     if not key:
         try:
@@ -190,7 +190,7 @@ def luu_api_key(key: str):
     os.replace(tmp, p)
 
 
-def che_api_key(key: str | None) -> str:
+def mask_api_key(key: str | None) -> str:
     if not key:
         return ""
     return key[:4] + "…" + key[-4:] if len(key) > 10 else "…"
@@ -200,246 +200,246 @@ def che_api_key(key: str | None) -> str:
 #  TIEN ICH
 # --------------------------------------------------------------------------
 
-def doan_mime(duong_dan: str) -> str:
-    return _MIME.get(os.path.splitext(duong_dan)[1].lower(), "application/octet-stream")
+def guess_mime(path: str) -> str:
+    return _MIME.get(os.path.splitext(path)[1].lower(), "application/octet-stream")
 
 
-def la_model_go_chu(model: str) -> bool:
+def is_transcribe_model(model: str) -> bool:
     return "transcribe" in (model or "").lower()
 
 
-def ngu(so_giay: float, nen_dung=None):
+def sleep(seconds: float, should_stop=None):
     """Ngu tung giay mot de nut Dung co tac dung ngay ca khi dang cho thu lai."""
-    het = time.monotonic() + max(0.0, so_giay)
+    deadline = time.monotonic() + max(0.0, seconds)
     while True:
-        if nen_dung is not None and nen_dung():
-            raise DaDung()
-        con = het - time.monotonic()
-        if con <= 0:
+        if should_stop is not None and should_stop():
+            raise Stopped()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return
-        time.sleep(min(1.0, con))
+        time.sleep(min(1.0, remaining))
 
 
-def _giay(chuoi) -> float:
+def _to_seconds(raw) -> float:
     """'30s', '1.5s', 30, {"seconds": 1, "nanos": 5e8} -> so giay."""
-    if isinstance(chuoi, dict):
+    if isinstance(raw, dict):
         try:
-            return float(chuoi.get("seconds") or 0) + float(chuoi.get("nanos") or 0) / 1e9
+            return float(raw.get("seconds") or 0) + float(raw.get("nanos") or 0) / 1e9
         except (TypeError, ValueError):
             return 0.0
     try:
-        return float(re.sub(r"[^0-9.]", "", str(chuoi)) or 0)
+        return float(re.sub(r"[^0-9.]", "", str(raw)) or 0)
     except ValueError:
         return 0.0
 
 
-def _json(than: bytes) -> dict:
+def _json(body: bytes) -> dict:
     try:
-        du_lieu = json.loads(than.decode("utf-8") or "{}")
+        data = json.loads(body.decode("utf-8") or "{}")
     except (UnicodeDecodeError, ValueError):
-        raise LoiGoogleAI("Google AI tra ve du lieu khong phai JSON: "
-                          + than[:200].decode("utf-8", "replace"), LOI_TAM_THOI) from None
-    return du_lieu if isinstance(du_lieu, dict) else {}
+        raise GoogleAIError("Google AI tra ve du lieu khong phai JSON: "
+                            + body[:200].decode("utf-8", "replace"), ERR_TEMPORARY) from None
+    return data if isinstance(data, dict) else {}
 
 
-_VI_PHAM_TRONG_MESSAGE = re.compile(
+_VIOLATION_IN_MESSAGE = re.compile(
     r"Quota exceeded for metric:\s*([^\s,]+)\s*,\s*limit:\s*(\d+)(?:\s*,\s*model:\s*([^\s,]+))?", re.IGNORECASE)
-_TU_BI_CHAN = ("blocked", "prohibited_content", "blocklist")
+_BLOCKED_WORDS = ("blocked", "prohibited_content", "blocklist")
 
 
-def doc_vi_pham(thong_bao: str, cac_chi_tiet: list) -> list[ViPhamHanMuc]:
+def parse_violations(message: str, detail_items: list) -> list[QuotaViolation]:
     """Cac han muc bi vuot: tu QuotaFailure trong details, khong co thi doc trong message."""
-    kq = []
-    for chi_tiet in cac_chi_tiet or []:
-        if not isinstance(chi_tiet, dict):
+    result = []
+    for details in detail_items or []:
+        if not isinstance(details, dict):
             continue
-        for v in chi_tiet.get("violations") or []:
+        for v in details.get("violations") or []:
             if not isinstance(v, dict) or not (v.get("quotaMetric") or v.get("quotaId")):
                 continue
-            chieu = v.get("quotaDimensions") if isinstance(v.get("quotaDimensions"), dict) else {}
+            dims = v.get("quotaDimensions") if isinstance(v.get("quotaDimensions"), dict) else {}
             try:
-                gioi_han = int(float(v.get("quotaValue") or 0))
+                limit = int(float(v.get("quotaValue") or 0))
             except (TypeError, ValueError):
-                gioi_han = 0
-            kq.append(ViPhamHanMuc(str(v.get("quotaMetric") or ""), gioi_han, str(chieu.get("model") or ""),
-                                   str(v.get("quotaId") or "")))
-    if not kq:
-        for m in _VI_PHAM_TRONG_MESSAGE.finditer(thong_bao or ""):
-            kq.append(ViPhamHanMuc(m.group(1), int(m.group(2)), (m.group(3) or "").rstrip(".")))
-    return kq
+                limit = 0
+            result.append(QuotaViolation(str(v.get("quotaMetric") or ""), limit, str(dims.get("model") or ""),
+                                         str(v.get("quotaId") or "")))
+    if not result:
+        for m in _VIOLATION_IN_MESSAGE.finditer(message or ""):
+            result.append(QuotaViolation(m.group(1), int(m.group(2)), (m.group(3) or "").rstrip(".")))
+    return result
 
 
-def loi_tu_http(ma: int, than: bytes, headers=None) -> LoiGoogleAI:
-    """Dich mot phan hoi HTTP loi thanh LoiGoogleAI, kem thoi gian nen cho (neu Google bao)."""
-    thong_bao, trang_thai, cho, cac_chi_tiet = "", "", 0.0, []
+def error_from_http(code: int, body: bytes, headers=None) -> GoogleAIError:
+    """Dich mot phan hoi HTTP loi thanh GoogleAIError, kem thoi gian nen cho (neu Google bao)."""
+    message, status, wait, detail_items = "", "", 0.0, []
     try:
-        du_lieu = json.loads((than or b"").decode("utf-8", "replace") or "{}")
-        loi = du_lieu.get("error", du_lieu) if isinstance(du_lieu, dict) else {}
-        if not isinstance(loi, dict):
-            loi = {"message": str(loi)}
-        thong_bao = str(loi.get("message") or "")
-        trang_thai = str(loi.get("status") or "")
-        cac_chi_tiet = loi.get("details") if isinstance(loi.get("details"), list) else []
-        for chi_tiet in cac_chi_tiet:
-            if not isinstance(chi_tiet, dict):
+        data = json.loads((body or b"").decode("utf-8", "replace") or "{}")
+        err = data.get("error", data) if isinstance(data, dict) else {}
+        if not isinstance(err, dict):
+            err = {"message": str(err)}
+        message = str(err.get("message") or "")
+        status = str(err.get("status") or "")
+        detail_items = err.get("details") if isinstance(err.get("details"), list) else []
+        for details in detail_items:
+            if not isinstance(details, dict):
                 continue
-            if chi_tiet.get("retryDelay"):
-                cho = max(cho, _giay(chi_tiet["retryDelay"]))
-            if chi_tiet.get("reason"):
-                trang_thai = f"{trang_thai} {chi_tiet['reason']}".strip()
+            if details.get("retryDelay"):
+                wait = max(wait, _to_seconds(details["retryDelay"]))
+            if details.get("reason"):
+                status = f"{status} {details['reason']}".strip()
     except ValueError:
-        thong_bao = (than or b"")[:300].decode("utf-8", "replace")
+        message = (body or b"")[:300].decode("utf-8", "replace")
     if headers is not None and headers.get("Retry-After"):
-        cho = max(cho, _giay(headers.get("Retry-After")))
+        wait = max(wait, _to_seconds(headers.get("Retry-After")))
     # Loi 429 cua Interactions API khong co RetryInfo trong details, chi ghi
     # "Please retry in 17.099322891s." trong message.
-    m = re.search(r"retry in\s+([\d.]+)\s*s", thong_bao, re.IGNORECASE)
+    m = re.search(r"retry in\s+([\d.]+)\s*s", message, re.IGNORECASE)
     if m:
-        cho = max(cho, _giay(m.group(1)))
+        wait = max(wait, _to_seconds(m.group(1)))
 
-    mo_ta = f"HTTP {ma}" + (f" {trang_thai}" if trang_thai else "") + (f": {thong_bao}" if thong_bao else "")
-    vi_pham = []
-    chu = f"{trang_thai} {thong_bao}".lower()
-    if ma == 429:
-        loai = LOI_HAN_MUC
-        vi_pham = doc_vi_pham(thong_bao, cac_chi_tiet)
-    elif ma >= 500:
-        loai = LOI_QUA_TAI
-    elif ma == 408:
-        loai = LOI_TAM_THOI
-    elif ma == 400 and any(t in chu for t in _TU_BI_CHAN):
+    describe = f"HTTP {code}" + (f" {status}" if status else "") + (f": {message}" if message else "")
+    violations = []
+    text = f"{status} {message}".lower()
+    if code == 429:
+        kind = ERR_QUOTA
+        violations = parse_violations(message, detail_items)
+    elif code >= 500:
+        kind = ERR_OVERLOAD
+    elif code == 408:
+        kind = ERR_TEMPORARY
+    elif code == 400 and any(t in text for t in _BLOCKED_WORDS):
         # Loi that 2026-09-17 voi gemini-3.8-flash: "Input blocked: This request was blocked by
         # Gemini's filters..." Chi rieng yeu cau do bi chan, model van dung duoc.
-        loai = LOI_BI_CHAN
-    elif ma == 404 and "model" in chu:
-        loai = LOI_MODEL
-    elif ma in (400, 401, 403, 404):
-        loai = LOI_CAU_HINH
+        kind = ERR_BLOCKED
+    elif code == 404 and "model" in text:
+        kind = ERR_MODEL
+    elif code in (400, 401, 403, 404):
+        kind = ERR_CONFIG
     else:
-        loai = LOI_KHAC
-    return LoiGoogleAI(mo_ta, loai, ma, cho, vi_pham)
+        kind = ERR_OTHER
+    return GoogleAIError(describe, kind, code, wait, violations)
 
 
-def _cac_noi_dung_model(tra_ve: dict):
-    for buoc in tra_ve.get("steps") or []:
-        if not isinstance(buoc, dict) or buoc.get("type") != "model_output":
+def _model_outputs(response: dict):
+    for step in response.get("steps") or []:
+        if not isinstance(step, dict) or step.get("type") != "model_output":
             continue
-        for noi_dung in buoc.get("content") or []:
-            if isinstance(noi_dung, dict) and noi_dung.get("type") == "text":
-                yield noi_dung
+        for content in step.get("content") or []:
+            if isinstance(content, dict) and content.get("type") == "text":
+                yield content
 
 
-def trich_van_ban(tra_ve: dict) -> str:
+def extract_text(response: dict) -> str:
     """Lay chu tu mot Interaction: cac noi dung text trong buoc model_output."""
-    if isinstance(tra_ve.get("output_text"), str):
-        return tra_ve["output_text"]
-    return "".join(nd["text"] for nd in _cac_noi_dung_model(tra_ve) if nd.get("text"))
+    if isinstance(response.get("output_text"), str):
+        return response["output_text"]
+    return "".join(nd["text"] for nd in _model_outputs(response) if nd.get("text"))
 
 
-def trich_tu(tra_ve: dict) -> list[dict]:
+def extract_words(response: dict) -> list[dict]:
     """
     Cac tu co moc thoi gian (annotation type word_info) cua model *-transcribe:
         [{"tu", "nguoi_noi" (hoac None), "bat_dau", "ket_thuc"}, ...] theo thu tu noi.
     Moc tinh bang giay tu dau doan audio gui len.
     """
-    tu = []
-    for nd in _cac_noi_dung_model(tra_ve):
-        for ghi_chu in nd.get("annotations") or []:
-            if not isinstance(ghi_chu, dict) or ghi_chu.get("type") != "word_info":
+    words = []
+    for nd in _model_outputs(response):
+        for annotation in nd.get("annotations") or []:
+            if not isinstance(annotation, dict) or annotation.get("type") != "word_info":
                 continue
-            chu = str(ghi_chu.get("text") or "").strip()
-            if not chu:
+            text = str(annotation.get("text") or "").strip()
+            if not text:
                 continue
-            bat_dau = _giay(ghi_chu.get("start_offset"))
-            ket_thuc = max(bat_dau, _giay(ghi_chu.get("end_offset")))
-            tu.append({"tu": chu, "nguoi_noi": ghi_chu.get("speaker") or None,
-                       "bat_dau": round(bat_dau, 3), "ket_thuc": round(ket_thuc, 3)})
-    return tu
+            start = _to_seconds(annotation.get("start_offset"))
+            end = max(start, _to_seconds(annotation.get("end_offset")))
+            words.append({"tu": text, "nguoi_noi": annotation.get("speaker") or None,
+                          "bat_dau": round(start, 3), "ket_thuc": round(end, 3)})
+    return words
 
 
-def kiem_tra_trang_thai(tra_ve: dict) -> dict:
-    """Nem LoiGoogleAI neu Interaction khong xong. 'incomplete' ma co chu thi van nhan."""
-    trang_thai = str(tra_ve.get("status") or "completed").lower()
-    if trang_thai == "completed":
-        return tra_ve
+def check_status(response: dict) -> dict:
+    """Nem GoogleAIError neu Interaction khong xong. 'incomplete' ma co chu thi van nhan."""
+    status = str(response.get("status") or "completed").lower()
+    if status == "completed":
+        return response
 
-    chi_tiet = "; ".join(
+    details = "; ".join(
         str(e.get("message") or e.get("code") or e) if isinstance(e, dict) else str(e)
-        for e in tra_ve.get("errors") or []
+        for e in response.get("errors") or []
     )
-    if trang_thai == "incomplete" and trich_van_ban(tra_ve).strip():
+    if status == "incomplete" and extract_text(response).strip():
         log.warning("   Google AI tra ve ket qua chua tron ven (status incomplete%s). "
-                    "Van giu phan da co.", f": {chi_tiet}" if chi_tiet else "")
-        return tra_ve
-    if trang_thai in ("in_progress", "queued"):
-        loai = LOI_TAM_THOI
-    elif any(t in f"{trang_thai} {chi_tiet}".lower() for t in _TU_BI_CHAN):
-        loai = LOI_BI_CHAN
+                    "Van giu phan da co.", f": {details}" if details else "")
+        return response
+    if status in ("in_progress", "queued"):
+        kind = ERR_TEMPORARY
+    elif any(t in f"{status} {details}".lower() for t in _BLOCKED_WORDS):
+        kind = ERR_BLOCKED
     else:
-        loai = LOI_KHAC
-    raise LoiGoogleAI(f"Google AI bao viec go chu '{trang_thai}'"
-                      + (f": {chi_tiet}" if chi_tiet else ""), loai)
+        kind = ERR_OTHER
+    raise GoogleAIError(f"Google AI bao viec go chu '{status}'"
+                        + (f": {details}" if details else ""), kind)
 
 
-def doc_ket_qua(tra_ve: dict) -> str:
-    return trich_van_ban(kiem_tra_trang_thai(tra_ve))
+def parse_response(response: dict) -> str:
+    return extract_text(check_status(response))
 
 
-def tao_yeu_cau(ch, file_uri: str, mime: str, prompt: str | None = None, *,
-                model: str | None = None, tach_nguoi_noi: bool = False, moc_tung_tu: bool = False,
-                tai_lieu: tuple[str, str] | None = None, van_ban_kem: str | None = None) -> dict:
+def build_request(cfg, file_uri: str, mime: str, prompt: str | None = None, *,
+                  model: str | None = None, diarize: bool = False, word_timestamps: bool = False,
+                  document: tuple[str, str] | None = None, attached_text: str | None = None) -> dict:
     """
-    ch: CauHinh (cau_hinh.py), chi doc cac truong cua muc [GOOGLE_AI].
-    model: mac dinh ch.model. tai_lieu: (uri, mime) cua file van ban tai len kem.
-    van_ban_kem: chen vao cuoi prompt (thay cho tai_lieu).
-    tach_nguoi_noi / moc_tung_tu: chi co nghia voi model *-transcribe.
+    ch: Config (config.py), chi doc cac truong cua muc [GOOGLE_AI].
+    model: mac dinh cfg.model. document: (uri, mime) cua file van ban tai len kem.
+    attached_text: chen vao cuoi prompt (thay cho document).
+    diarize / word_timestamps: chi co nghia voi model *-transcribe.
     """
-    model = model or ch.model
-    am_thanh = {"type": "audio", "uri": file_uri, "mime_type": mime}
-    yeu_cau = {"model": model}
-    if la_model_go_chu(model):
-        che_do = {"type": ch.che_do_go_chu or "smart"}
-        co_moc = tach_nguoi_noi or moc_tung_tu
-        if co_moc:
+    model = model or cfg.model
+    audio_part = {"type": "audio", "uri": file_uri, "mime_type": mime}
+    request = {"model": model}
+    if is_transcribe_model(model):
+        mode = {"type": cfg.transcribe_mode or "smart"}
+        timestamps = diarize or word_timestamps
+        if timestamps:
             # Google: smart khong di cung diarization / timestamps.
-            che_do["type"] = "verbatim"
-            if tach_nguoi_noi:
-                che_do["diarization_mode"] = "speaker"
-            che_do["timestamp_granularities"] = ["word"]
-        cau_hinh_go_chu = {"mode": che_do}
-        if ch.ngon_ngu:
-            cau_hinh_go_chu["language_codes"] = list(ch.ngon_ngu)
+            mode["type"] = "verbatim"
+            if diarize:
+                mode["diarization_mode"] = "speaker"
+            mode["timestamp_granularities"] = ["word"]
+        transcription_config = {"mode": mode}
+        if cfg.languages:
+            transcription_config["language_codes"] = list(cfg.languages)
         # Google: custom_vocabulary khong di cung diarization / timestamps.
-        if ch.tu_vung and not co_moc:
-            cau_hinh_go_chu["custom_vocabulary"] = list(ch.tu_vung)
-        yeu_cau["input"] = [am_thanh]
-        yeu_cau["generation_config"] = {"transcription_config": cau_hinh_go_chu}
+        if cfg.vocabulary and not timestamps:
+            transcription_config["custom_vocabulary"] = list(cfg.vocabulary)
+        request["input"] = [audio_part]
+        request["generation_config"] = {"transcription_config": transcription_config}
     else:
-        noi_dung = (prompt or "Transcribe this audio.").strip()
-        if ch.ngon_ngu:
-            noi_dung += f"\nSpoken language(s): {', '.join(ch.ngon_ngu)}."
-        if ch.tu_vung:
-            noi_dung += f"\nTerms that may appear: {', '.join(ch.tu_vung)}."
-        if van_ban_kem:
-            noi_dung += "\n\nSPEAKER MAP:\n" + van_ban_kem.strip()
-        yeu_cau["input"] = [{"type": "text", "text": noi_dung}, am_thanh]
-        if tai_lieu:
-            yeu_cau["input"].append({"type": "document", "uri": tai_lieu[0], "mime_type": tai_lieu[1]})
-    if not ch.luu_tren_server:
-        yeu_cau["store"] = False
-    return yeu_cau
+        content = (prompt or "Transcribe this audio.").strip()
+        if cfg.languages:
+            content += f"\nSpoken language(s): {', '.join(cfg.languages)}."
+        if cfg.vocabulary:
+            content += f"\nTerms that may appear: {', '.join(cfg.vocabulary)}."
+        if attached_text:
+            content += "\n\nSPEAKER MAP:\n" + attached_text.strip()
+        request["input"] = [{"type": "text", "text": content}, audio_part]
+        if document:
+            request["input"].append({"type": "document", "uri": document[0], "mime_type": document[1]})
+    if not cfg.store_on_server:
+        request["store"] = False
+    return request
 
 
-def doc_so_token_dau_vao(tra_ve: dict) -> int:
+def parse_input_tokens(response: dict) -> int:
     """So token dau vao Google tinh cho mot Interaction, 0 neu phan hoi khong co."""
-    usage = tra_ve.get("usage") or tra_ve.get("usageMetadata") or {}
-    for truong in ("total_input_tokens", "input_tokens", "promptTokenCount"):
+    usage = response.get("usage") or response.get("usageMetadata") or {}
+    for field_name in ("total_input_tokens", "input_tokens", "promptTokenCount"):
         try:
-            so = int(usage.get(truong) or 0)
+            num = int(usage.get(field_name) or 0)
         except (TypeError, ValueError):
-            so = 0
-        if so > 0:
-            return so
+            num = 0
+        if num > 0:
+            return num
     return 0
 
 
@@ -447,7 +447,7 @@ def doc_so_token_dau_vao(tra_ve: dict) -> int:
 #  DIEU TIET (han muc token / yeu cau moi phut, rieng tung model)
 # --------------------------------------------------------------------------
 
-class DieuTiet:
+class RateLimiter:
     """
     Giu nhip gui de khong vuot han muc token dau vao va so yeu cau MOI PHUT cua mot model
     (goi mien phi cua gemini-3.5-transcribe: 10000 token/phut).
@@ -458,358 +458,396 @@ class DieuTiet:
     gui do da dung het han muc ca phut, tuc la hai lan gui cach nhau >= 60 giay:
     cham hon mot chut nhung khong bao gio dinh 429.
 
-    Moi model mot DieuTiet (dieu_tiet_cua_model), dung chung cho ca tien trinh: Google
+    Moi model mot RateLimiter (model_rate_limiter), dung chung cho ca tien trinh: Google
     tinh han muc theo API key va theo model, nen doi sang model du phong thi khong phai
     cho han muc cua model cu.
     """
 
-    CUA_SO_GIAY = 60.0
-    DU_PHONG_GIAY = 1.0
+    WINDOW_SEC = 60.0
+    MARGIN_SEC = 1.0
 
-    def __init__(self, dong_ho=time.monotonic):
-        self.dong_ho = dong_ho
-        self._khoa = threading.Lock()
-        self._lich_su: list[tuple[float, int]] = []
-        self.token_moi_giay_audio: float | None = None
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._history: list[tuple[float, int]] = []
+        self.tokens_per_audio_sec: float | None = None
 
-    def _con_trong_cua_so(self, bay_gio: float) -> list[tuple[float, int]]:
-        self._lich_su = [(t, n) for t, n in self._lich_su if bay_gio - t < self.CUA_SO_GIAY]
-        return self._lich_su
+    def _in_window(self, now: float) -> list[tuple[float, int]]:
+        self._history = [(t, n) for t, n in self._history if now - t < self.WINDOW_SEC]
+        return self._history
 
-    def da_dung(self) -> int:
-        with self._khoa:
-            return sum(n for _, n in self._con_trong_cua_so(self.dong_ho()))
+    def tokens_used(self) -> int:
+        with self._lock:
+            return sum(n for _, n in self._in_window(self.clock()))
 
-    def so_yeu_cau(self) -> int:
+    def request_count(self) -> int:
         """So yeu cau da gui trong 60 giay qua (ke ca yeu cau bi loi)."""
-        with self._khoa:
-            return len(self._con_trong_cua_so(self.dong_ho()))
+        with self._lock:
+            return len(self._in_window(self.clock()))
 
-    def uoc_luong(self, so_giay_audio: float | None, gioi_han: int) -> int:
-        if self.token_moi_giay_audio and so_giay_audio:
+    def estimate(self, audio_seconds: float | None, limit: int) -> int:
+        if self.tokens_per_audio_sec and audio_seconds:
             # Them 10% phong khi doan nay nhieu tieng noi hon doan truoc.
-            return int(self.token_moi_giay_audio * so_giay_audio * 1.1)
-        return gioi_han
+            return int(self.tokens_per_audio_sec * audio_seconds * 1.1)
+        return limit
 
-    def thoi_gian_can_cho(self, gioi_han: int, du_kien: int) -> float:
-        if gioi_han <= 0:
+    def wait_time(self, limit: int, expected: int) -> float:
+        if limit <= 0:
             return 0.0
-        with self._khoa:
-            bay_gio = self.dong_ho()
-            lich_su = self._con_trong_cua_so(bay_gio)
+        with self._lock:
+            now = self.clock()
+            history = self._in_window(now)
             # Mot doan to hon ca han muc thi chi can cua so trong la gui (Google van nhan).
-            can = sum(n for _, n in lich_su) + min(du_kien, gioi_han) - gioi_han
-            if not lich_su or can <= 0:
+            excess = sum(n for _, n in history) + min(expected, limit) - limit
+            if not history or excess <= 0:
                 return 0.0
-            giai_phong = 0
-            for t, n in lich_su:
-                giai_phong += n
-                if giai_phong >= can:
-                    return max(0.0, t + self.CUA_SO_GIAY + self.DU_PHONG_GIAY - bay_gio)
+            freed = 0
+            for t, n in history:
+                freed += n
+                if freed >= excess:
+                    return max(0.0, t + self.WINDOW_SEC + self.MARGIN_SEC - now)
             return 0.0
 
-    def thoi_gian_can_cho_yeu_cau(self, gioi_han: int) -> float:
-        """Cho bao lau de gui them mot yeu cau ma khong vuot gioi_han yeu cau/phut."""
-        if gioi_han <= 0:
+    def request_wait_time(self, limit: int) -> float:
+        """Cho bao lau de gui them mot yeu cau ma khong vuot limit yeu cau/phut."""
+        if limit <= 0:
             return 0.0
-        with self._khoa:
-            bay_gio = self.dong_ho()
-            lich_su = self._con_trong_cua_so(bay_gio)
-            thua = len(lich_su) - gioi_han + 1
-            if thua <= 0:
+        with self._lock:
+            now = self.clock()
+            history = self._in_window(now)
+            surplus = len(history) - limit + 1
+            if surplus <= 0:
                 return 0.0
-            return max(0.0, lich_su[thua - 1][0] + self.CUA_SO_GIAY + self.DU_PHONG_GIAY - bay_gio)
+            return max(0.0, history[surplus - 1][0] + self.WINDOW_SEC + self.MARGIN_SEC - now)
 
-    def ghi(self, luc_gui: float, so_token: int, so_giay_audio: float | None = None,
-            thuc_te: bool = True):
-        with self._khoa:
-            self._lich_su.append((luc_gui, int(so_token)))
-            self._lich_su.sort()
-            if thuc_te and so_token > 0 and so_giay_audio:
-                self.token_moi_giay_audio = so_token / so_giay_audio
-
-
-_DIEU_TIET_THEO_MODEL: dict[str, DieuTiet] = {}
-_KHOA_DIEU_TIET = threading.Lock()
+    def record(self, sent_at: float, token_count: int, audio_seconds: float | None = None,
+               actual: bool = True):
+        with self._lock:
+            self._history.append((sent_at, int(token_count)))
+            self._history.sort()
+            if actual and token_count > 0 and audio_seconds:
+                self.tokens_per_audio_sec = token_count / audio_seconds
 
 
-def dieu_tiet_cua_model(model: str) -> DieuTiet:
-    with _KHOA_DIEU_TIET:
-        if model not in _DIEU_TIET_THEO_MODEL:
-            _DIEU_TIET_THEO_MODEL[model] = DieuTiet()
-        return _DIEU_TIET_THEO_MODEL[model]
+_LIMITERS_BY_MODEL: dict[str, RateLimiter] = {}
+_LIMITERS_LOCK = threading.Lock()
+
+
+def model_rate_limiter(model: str) -> RateLimiter:
+    with _LIMITERS_LOCK:
+        if model not in _LIMITERS_BY_MODEL:
+            _LIMITERS_BY_MODEL[model] = RateLimiter()
+        return _LIMITERS_BY_MODEL[model]
 
 
 # --------------------------------------------------------------------------
 #  MAY KHACH
 # --------------------------------------------------------------------------
 
-class MayKhach:
-    def __init__(self, api_key: str, timeout: float = 600, mo_url=None, dieu_tiet=None, so_theo_doi=None):
+class Client:
+    def __init__(self, api_key: str, timeout: float = 600, opener=None, limiter=None, tracker=None):
         self.api_key = api_key
         self.timeout = timeout
         # Cho phep test thay urlopen bang ham gia.
-        self._mo_url = mo_url or urllib.request.urlopen
-        # Test truyen mot DieuTiet (dong ho gia) dung cho moi model; binh thuong moi model mot cai.
-        self._dieu_tiet = dieu_tiet
-        # han_muc.SoTheoDoi: ghi luot dung, loi, han muc Google bao. None = khong ghi.
-        self.so_theo_doi = so_theo_doi
-        self.so_token_lan_cuoi = 0
+        self._opener = opener or urllib.request.urlopen
+        # Test truyen mot RateLimiter (dong ho gia) dung cho moi model; binh thuong moi model mot cai.
+        self._limiter = limiter
+        # quota.QuotaTracker: ghi luot dung, loi, han muc Google bao. None = khong ghi.
+        self.tracker = tracker
+        self.last_token_count = 0
 
-    def dieu_tiet_cho(self, model: str) -> DieuTiet:
-        return self._dieu_tiet or dieu_tiet_cua_model(model)
+    def limiter_for(self, model: str) -> RateLimiter:
+        return self._limiter or model_rate_limiter(model)
 
-    def gioi_han(self, ch, model: str) -> tuple[int, int, int]:
+    def limit(self, cfg, model: str) -> tuple[int, int, int]:
         """(token/phut, yeu cau/phut, yeu cau/ngay) dang ap dung cho model."""
-        if self.so_theo_doi is not None:
-            h = self.so_theo_doi.gioi_han(ch, model)
+        if self.tracker is not None:
+            h = self.tracker.limit(cfg, model)
             return h.tpm, h.rpm, h.rpd
-        return ch.han_muc_cua(model)
+        return cfg.quota_for(model)
 
-    def _goi(self, method: str, url: str, du_lieu: bytes | None = None, headers=None,
-             json_body=None, timeout: float | None = None):
+    def _call(self, method: str, url: str, data: bytes | None = None, headers=None,
+              json_body=None, timeout: float | None = None):
         h = {"x-goog-api-key": self.api_key}
         if json_body is not None:
-            du_lieu = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+            data = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
             h["Content-Type"] = "application/json"
         h.update(headers or {})
-        yeu_cau = urllib.request.Request(url, data=du_lieu, headers=h, method=method)
+        request = urllib.request.Request(url, data=data, headers=h, method=method)
         try:
-            with self._mo_url(yeu_cau, timeout=timeout or self.timeout) as phan_hoi:
-                return phan_hoi.status, phan_hoi.headers, phan_hoi.read()
+            with self._opener(request, timeout=timeout or self.timeout) as resp:
+                return resp.status, resp.headers, resp.read()
         except urllib.error.HTTPError as e:
             try:
-                than = e.read()
+                body = e.read()
             except Exception:
-                than = b""
-            raise loi_tu_http(e.code, than, e.headers) from None
+                body = b""
+            raise error_from_http(e.code, body, e.headers) from None
         except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError,
                 http.client.HTTPException) as e:
-            ly_do = getattr(e, "reason", None) or e
-            raise LoiGoogleAI(f"Khong ket noi duoc toi Google AI: {ly_do}", LOI_TAM_THOI) from None
+            reason = getattr(e, "reason", None) or e
+            raise GoogleAIError(f"Khong ket noi duoc toi Google AI: {reason}", ERR_TEMPORARY) from None
 
     # ---------- Files API ----------
 
-    def tai_len(self, duong_dan: str, mime: str | None = None) -> dict:
-        mime = mime or doan_mime(duong_dan)
-        with open(duong_dan, "rb") as f:
-            du_lieu = f.read()
+    def upload(self, path: str, mime: str | None = None) -> dict:
+        mime = mime or guess_mime(path)
+        with open(path, "rb") as f:
+            data = f.read()
 
-        _, headers, _ = self._goi(
-            "POST", f"{API_GOC}/upload/{PHIEN_BAN}/files",
-            json_body={"file": {"display_name": os.path.basename(duong_dan)}},
+        _, headers, _ = self._call(
+            "POST", f"{API_ROOT}/upload/{VERSION}/files",
+            json_body={"file": {"display_name": os.path.basename(path)}},
             headers={
                 "X-Goog-Upload-Protocol": "resumable",
                 "X-Goog-Upload-Command": "start",
-                "X-Goog-Upload-Header-Content-Length": str(len(du_lieu)),
+                "X-Goog-Upload-Header-Content-Length": str(len(data)),
                 "X-Goog-Upload-Header-Content-Type": mime,
             },
             timeout=60,
         )
-        url_tai_len = headers.get("X-Goog-Upload-URL") if headers is not None else None
-        if not url_tai_len:
-            raise LoiGoogleAI("Google AI khong tra ve dia chi tai len (X-Goog-Upload-URL).",
-                              LOI_TAM_THOI)
+        upload_url = headers.get("X-Goog-Upload-URL") if headers is not None else None
+        if not upload_url:
+            raise GoogleAIError("Google AI khong tra ve dia chi tai len (X-Goog-Upload-URL).",
+                                ERR_TEMPORARY)
 
-        _, _, than = self._goi(
-            "POST", url_tai_len, du_lieu=du_lieu,
+        _, _, body = self._call(
+            "POST", upload_url, data=data,
             headers={
-                "Content-Length": str(len(du_lieu)),
+                "Content-Length": str(len(data)),
                 "X-Goog-Upload-Offset": "0",
                 "X-Goog-Upload-Command": "upload, finalize",
             },
         )
-        file = _json(than).get("file") or {}
+        file = _json(body).get("file") or {}
         if not file.get("name") or not file.get("uri"):
-            raise LoiGoogleAI("Tai len xong nhung Google AI khong tra ve ten/uri cua file.",
-                              LOI_TAM_THOI)
+            raise GoogleAIError("Tai len xong nhung Google AI khong tra ve ten/uri cua file.",
+                                ERR_TEMPORARY)
         return file
 
-    def cho_file_san_sang(self, file: dict, toi_da_giay: float = 300, nen_dung=None) -> dict:
-        het = time.monotonic() + toi_da_giay
+    def wait_file_ready(self, file: dict, max_seconds: float = 300, should_stop=None) -> dict:
+        deadline = time.monotonic() + max_seconds
         while str(file.get("state") or "ACTIVE").upper() == "PROCESSING":
-            if time.monotonic() > het:
-                raise LoiGoogleAI(f"File {file.get('name')} van dang xu ly sau "
-                                  f"{toi_da_giay:.0f} giay.", LOI_TAM_THOI)
-            ngu(2, nen_dung)
-            _, _, than = self._goi("GET", f"{API_GOC}/{PHIEN_BAN}/{file['name']}", timeout=60)
-            file = _json(than) or file
+            if time.monotonic() > deadline:
+                raise GoogleAIError(f"File {file.get('name')} van dang xu ly sau "
+                                    f"{max_seconds:.0f} giay.", ERR_TEMPORARY)
+            sleep(2, should_stop)
+            _, _, body = self._call("GET", f"{API_ROOT}/{VERSION}/{file['name']}", timeout=60)
+            file = _json(body) or file
         if str(file.get("state") or "").upper() == "FAILED":
-            raise LoiGoogleAI(f"Google AI khong xu ly duoc file {file.get('name')}.", LOI_KHAC)
+            raise GoogleAIError(f"Google AI khong xu ly duoc file {file.get('name')}.", ERR_OTHER)
         return file
 
-    def xoa_file(self, ten: str):
+    def delete_file(self, name: str):
         try:
-            self._goi("DELETE", f"{API_GOC}/{PHIEN_BAN}/{ten}", timeout=60)
-        except LoiGoogleAI as e:
+            self._call("DELETE", f"{API_ROOT}/{VERSION}/{name}", timeout=60)
+        except GoogleAIError as e:
             # Khong xoa duoc thi Google cung tu xoa sau 48 gio, khong dang de dung viec.
-            log.warning("   Khong xoa duoc %s tren Google AI (%s).", ten, e)
+            log.warning("   Khong xoa duoc %s tren Google AI (%s).", name, e)
 
     # ---------- Models ----------
 
-    def liet_ke_model(self) -> list[str]:
-        ten, token = [], ""
+    def list_models(self) -> list[str]:
+        names, token = [], ""
         while True:
-            url = f"{API_GOC}/{PHIEN_BAN}/models?pageSize=1000"
+            url = f"{API_ROOT}/{VERSION}/models?pageSize=1000"
             if token:
                 url += "&pageToken=" + urllib.parse.quote(token)
-            du_lieu = _json(self._goi("GET", url, timeout=30)[2])
-            for m in du_lieu.get("models") or []:
+            data = _json(self._call("GET", url, timeout=30)[2])
+            for m in data.get("models") or []:
                 n = str(m.get("name") or "")
-                ten.append(n[len("models/"):] if n.startswith("models/") else n)
-            token = du_lieu.get("nextPageToken")
+                names.append(n[len("models/"):] if n.startswith("models/") else n)
+            token = data.get("nextPageToken")
             if not token:
-                return [t for t in ten if t]
+                return [t for t in names if t]
 
     # ---------- Han muc ----------
 
-    def thoi_gian_cho_han_muc(self, ch, model: str, so_giay_audio: float | None) -> float:
+    def quota_wait_time(self, cfg, model: str, audio_seconds: float | None) -> float:
         """Phai cho bao lau truoc khi gui mot doan cho model (han muc token/phut va yeu cau/phut)."""
-        tpm, rpm, _ = self.gioi_han(ch, model)
-        dt = self.dieu_tiet_cho(model)
-        return max(dt.thoi_gian_can_cho(tpm, dt.uoc_luong(so_giay_audio, tpm)), dt.thoi_gian_can_cho_yeu_cau(rpm))
+        tpm, rpm, _ = self.limit(cfg, model)
+        limiter = self.limiter_for(model)
+        return max(limiter.wait_time(tpm, limiter.estimate(audio_seconds, tpm)), limiter.request_wait_time(rpm))
 
-    def _cho(self, model: str, ly_do: str, giay: float, nen_dung, chi_tiet: str = ""):
+    def _wait(self, model: str, reason: str, sec: float, should_stop, details: str = ""):
         """Ngu, dong thoi bao cho trang Han muc biet dang cho gi, toi luc nao."""
-        if self.so_theo_doi is not None:
-            self.so_theo_doi.dat_dang_cho(model, ly_do, self.so_theo_doi.dong_ho() + giay, chi_tiet)
+        if self.tracker is not None:
+            self.tracker.set_waiting(model, reason, self.tracker.clock() + sec, details)
         try:
-            ngu(giay, nen_dung)
+            sleep(sec, should_stop)
         finally:
-            if self.so_theo_doi is not None:
-                self.so_theo_doi.xoa_dang_cho()
+            if self.tracker is not None:
+                self.tracker.clear_waiting()
 
-    def _cho_han_muc(self, ch, model: str, so_giay_audio: float | None, nen_dung):
-        tpm, rpm, _ = self.gioi_han(ch, model)
-        dt = self.dieu_tiet_cho(model)
-        du_kien = dt.uoc_luong(so_giay_audio, tpm)
-        cho_token = dt.thoi_gian_can_cho(tpm, du_kien)
-        cho_yeu_cau = dt.thoi_gian_can_cho_yeu_cau(rpm)
-        if cho_token <= 0 and cho_yeu_cau <= 0:
+    def _wait_for_quota(self, cfg, model: str, audio_seconds: float | None, should_stop):
+        tpm, rpm, _ = self.limit(cfg, model)
+        limiter = self.limiter_for(model)
+        expected = limiter.estimate(audio_seconds, tpm)
+        token_wait = limiter.wait_time(tpm, expected)
+        request_wait = limiter.request_wait_time(rpm)
+        if token_wait <= 0 and request_wait <= 0:
             return
-        if cho_token >= cho_yeu_cau:
+        if token_wait >= request_wait:
             log.info("   Cho %.0f giay cho khoi vuot han muc %d token/phut cua %s (60 giay qua da dung "
-                     "%d token, doan nay uoc %s token).", cho_token, tpm, model, dt.da_dung(),
-                     du_kien if dt.token_moi_giay_audio else "chua ro")
-            self._cho(model, "tpm", cho_token, nen_dung, f"{tpm}")
+                     "%d token, doan nay uoc %s token).", token_wait, tpm, model, limiter.tokens_used(),
+                     expected if limiter.tokens_per_audio_sec else "chua ro")
+            self._wait(model, "tpm", token_wait, should_stop, f"{tpm}")
         else:
-            log.info("   Cho %.0f giay cho khoi vuot han muc %d yeu cau/phut cua %s.", cho_yeu_cau, rpm, model)
-            self._cho(model, "rpm", cho_yeu_cau, nen_dung, f"{rpm}")
+            log.info("   Cho %.0f giay cho khoi vuot han muc %d yeu cau/phut cua %s.", request_wait, rpm, model)
+            self._wait(model, "rpm", request_wait, should_stop, f"{rpm}")
 
-    def _xu_ly_429(self, e: LoiGoogleAI, model: str):
+    def _handle_429(self, e: GoogleAIError, model: str):
         """Doan loi 429 la het han muc theo ngay hay theo phut; ghi nho han muc Google bao."""
-        so_60s = self.dieu_tiet_cho(model).so_yeu_cau()
-        for v in e.vi_pham:
-            theo = v.theo
-            if not theo:
+        requests_60s = self.limiter_for(model).request_count()
+        for v in e.violations:
+            unit = v.unit
+            if not unit:
                 # "generate_content_free_tier_requests, limit: 25" khong noi phut hay ngay. Trong 60 giay
                 # qua gui chua toi 25 yeu cau thi khong the la han muc phut: la han muc ngay (loi that
                 # 2026-09-17, app gui moi phut mot doan). Token thi Google gioi han theo phut.
-                theo = "phut" if v.la_token or not v.gioi_han or so_60s >= v.gioi_han else "ngay"
-            if theo == "ngay":
-                e.theo_ngay = True
-            if self.so_theo_doi is not None and v.gioi_han > 0:
-                truong = ("tpm" if theo == "phut" else "") if v.la_token else ("rpm" if theo == "phut" else "rpd")
-                if truong:
-                    self.so_theo_doi.hoc_han_muc(v.model or model, truong, v.gioi_han)
+                unit = "phut" if v.is_token or not v.limit or requests_60s >= v.limit else "ngay"
+            if unit == "ngay":
+                e.is_daily = True
+            if self.tracker is not None and v.limit > 0:
+                field_name = ("tpm" if unit == "phut" else "") if v.is_token else ("rpm" if unit == "phut" else "rpd")
+                if field_name:
+                    self.tracker.learn_quota(v.model or model, field_name, v.limit)
 
-    def _ghi_loi(self, model: str, e: LoiGoogleAI):
-        if self.so_theo_doi is not None:
-            self.so_theo_doi.ghi_loi(model, "han_muc_ngay" if e.theo_ngay else e.loai, str(e))
+    def _record_error(self, model: str, e: GoogleAIError):
+        if self.tracker is not None:
+            self.tracker.record_error(model, "han_muc_ngay" if e.is_daily else e.kind, str(e))
 
     # ---------- Go chu ----------
 
-    def _go_chu_mot_lan(self, duong_dan_audio: str, ch, prompt, nen_dung, so_giay_audio,
-                        tuy_chon: dict, file_kem: str | None) -> dict:
-        model = tuy_chon.get("model") or ch.model
-        tpm = self.gioi_han(ch, model)[0]
-        dt = self.dieu_tiet_cho(model)
+    def _transcribe_once(self, audio_path: str, cfg, prompt, should_stop, audio_seconds,
+                         options: dict, attachment: str | None) -> dict:
+        model = options.get("model") or cfg.model
+        tpm = self.limit(cfg, model)[0]
+        limiter = self.limiter_for(model)
         # Cho TRUOC khi tai len, de file khong nam khong tren Google trong luc cho.
-        self._cho_han_muc(ch, model, so_giay_audio, nen_dung)
-        da_tai_len = []
+        self._wait_for_quota(cfg, model, audio_seconds, should_stop)
+        uploaded = []
         try:
-            file = self.tai_len(duong_dan_audio)
-            da_tai_len.append(file["name"])
-            tai_lieu = None
-            if file_kem:
-                kem = self.tai_len(file_kem, doan_mime(file_kem))
-                da_tai_len.append(kem["name"])
-                kem = self.cho_file_san_sang(kem, nen_dung=nen_dung)
-                tai_lieu = (kem["uri"], kem.get("mimeType") or kem.get("mime_type") or doan_mime(file_kem))
-            file = self.cho_file_san_sang(file, nen_dung=nen_dung)
-            if nen_dung is not None and nen_dung():
-                raise DaDung()
-            mime = file.get("mimeType") or file.get("mime_type") or doan_mime(duong_dan_audio)
-            yeu_cau = tao_yeu_cau(ch, file["uri"], mime, prompt, tai_lieu=tai_lieu, **tuy_chon)
-            log.debug("   Yeu cau: %s", json.dumps(yeu_cau, ensure_ascii=False)[:2000])
-            luc_gui = dt.dong_ho()
+            file = self.upload(audio_path)
+            uploaded.append(file["name"])
+            document = None
+            if attachment:
+                attached = self.upload(attachment, guess_mime(attachment))
+                uploaded.append(attached["name"])
+                attached = self.wait_file_ready(attached, should_stop=should_stop)
+                document = (attached["uri"],
+                            attached.get("mimeType") or attached.get("mime_type") or guess_mime(attachment))
+            file = self.wait_file_ready(file, should_stop=should_stop)
+            if should_stop is not None and should_stop():
+                raise Stopped()
+            mime = file.get("mimeType") or file.get("mime_type") or guess_mime(audio_path)
+            request = build_request(cfg, file["uri"], mime, prompt, document=document, **options)
+            log.debug("   Yeu cau: %s", json.dumps(request, ensure_ascii=False)[:2000])
+            sent_at = limiter.clock()
             try:
-                _, _, than = self._goi("POST", f"{API_GOC}/{PHIEN_BAN}/interactions",
-                                       json_body=yeu_cau, timeout=ch.timeout_giay or self.timeout)
-            except LoiGoogleAI as e:
+                _, _, body = self._call("POST", f"{API_ROOT}/{VERSION}/interactions",
+                                        json_body=request, timeout=cfg.timeout_seconds or self.timeout)
+            except GoogleAIError as e:
                 # Yeu cau loi van tinh vao so yeu cau/phut. Bi 429 thi coi ca phut nay la da dung het token.
-                dt.ghi(luc_gui, tpm if e.ma_http == 429 else 0, thuc_te=False)
-                if e.ma_http == 429:
-                    self._xu_ly_429(e, model)
-                self._ghi_loi(model, e)
+                limiter.record(sent_at, tpm if e.http_status == 429 else 0, actual=False)
+                if e.http_status == 429:
+                    self._handle_429(e, model)
+                self._record_error(model, e)
                 raise
-            tra_ve = _json(than)
-            self.so_token_lan_cuoi = doc_so_token_dau_vao(tra_ve)
-            dt.ghi(luc_gui, self.so_token_lan_cuoi or tpm, so_giay_audio, thuc_te=self.so_token_lan_cuoi > 0)
+            response = _json(body)
+            self.last_token_count = parse_input_tokens(response)
+            limiter.record(sent_at, self.last_token_count or tpm, audio_seconds, actual=self.last_token_count > 0)
             try:
-                tra_ve = kiem_tra_trang_thai(tra_ve)
-            except LoiGoogleAI as e:
-                self._ghi_loi(model, e)
+                response = check_status(response)
+            except GoogleAIError as e:
+                self._record_error(model, e)
                 raise
-            if self.so_theo_doi is not None:
-                self.so_theo_doi.ghi_yeu_cau(model, self.so_token_lan_cuoi)
-            return tra_ve
+            if self.tracker is not None:
+                self.tracker.record_request(model, self.last_token_count)
+            return response
         finally:
-            if ch.xoa_file_tren_server:
-                for ten in da_tai_len:
-                    self.xoa_file(ten)
+            if cfg.delete_remote_file:
+                for name in uploaded:
+                    self.delete_file(name)
 
-    def go_chu_tho(self, duong_dan_audio: str, ch, prompt: str | None = None, nen_dung=None,
-                   so_giay_audio: float | None = None, *, model: str | None = None,
-                   tach_nguoi_noi: bool = False, moc_tung_tu: bool = False,
-                   file_kem: str | None = None, van_ban_kem: str | None = None, so_lan_thu: int = 0) -> dict:
+    def transcribe_raw(self, audio_path: str, cfg, prompt: str | None = None, should_stop=None,
+                       audio_seconds: float | None = None, *, model: str | None = None,
+                       diarize: bool = False, word_timestamps: bool = False,
+                       attachment: str | None = None, attached_text: str | None = None, max_attempts: int = 0) -> dict:
         """
         Gui mot doan audio, tra ve nguyen Interaction (dict) da kiem tra trang thai.
         Truoc khi gui thi cho du han muc token/phut va yeu cau/phut. Loi tam thoi thi thu lai
-        toi da ch.so_lan_thu_moi_doan lan, cho dung thoi gian Google yeu cau (hoac lau dan).
-        Het han muc trong ngay thi khong thu lai (nem LoiGoogleAI co theo_ngay = True).
-        so_lan_thu > 0: loi qua tai / het han muc chi thu chung do lan, vi con model du phong
+        toi da cfg.chunk_retries lan, cho dung thoi gian Google yeu cau (hoac lau dan).
+        Het han muc trong ngay thi khong thu lai (nem GoogleAIError co is_daily = True).
+        max_attempts > 0: loi qua tai / het han muc chi thu chung do lan, vi con model du phong
         de doi (loi mang van thu du so lan).
-        file_kem: file van ban tai len canh audio (chi model da nang).
+        attachment: file van ban tai len canh audio (chi model da nang).
         """
-        model = model or ch.model
-        tuy_chon = {"model": model, "tach_nguoi_noi": tach_nguoi_noi,
-                    "moc_tung_tu": moc_tung_tu, "van_ban_kem": van_ban_kem}
-        so_lan = max(1, ch.so_lan_thu_moi_doan)
-        so_lan_rieng_model = min(so_lan, so_lan_thu) if so_lan_thu > 0 else so_lan
-        self.so_token_lan_cuoi = 0
-        lan = 0
+        model = model or cfg.model
+        options = {"model": model, "diarize": diarize,
+                   "word_timestamps": word_timestamps, "attached_text": attached_text}
+        attempts = max(1, cfg.chunk_retries)
+        model_attempts = min(attempts, max_attempts) if max_attempts > 0 else attempts
+        self.last_token_count = 0
+        attempt = 0
         while True:
-            lan += 1
+            attempt += 1
             try:
-                return self._go_chu_mot_lan(duong_dan_audio, ch, prompt, nen_dung, so_giay_audio,
-                                            tuy_chon, file_kem)
-            except LoiGoogleAI as e:
-                toi_da = so_lan_rieng_model if e.loai in (LOI_QUA_TAI, LOI_HAN_MUC) else so_lan
-                if not e.thu_lai_duoc or lan >= toi_da:
+                return self._transcribe_once(audio_path, cfg, prompt, should_stop, audio_seconds,
+                                             options, attachment)
+            except GoogleAIError as e:
+                max_tries = model_attempts if e.kind in (ERR_OVERLOAD, ERR_QUOTA) else attempts
+                if not e.is_retryable or attempt >= max_tries:
                     raise
                 # Google noi ro phai cho bao lau thi cho dung chung do (them 2 giay
                 # du phong); khong noi thi cho lau dan 15, 30, 60... giay.
-                if e.cho_giay > 0:
-                    cho = min(_CHO_TOI_DA_GIUA_HAI_LAN_THU, e.cho_giay + 2)
+                if e.retry_after > 0:
+                    wait = min(_MAX_RETRY_WAIT_SEC, e.retry_after + 2)
                 else:
-                    cho = min(_CHO_TOI_DA_GIUA_HAI_LAN_THU, 15 * 2 ** (lan - 1))
+                    wait = min(_MAX_RETRY_WAIT_SEC, 15 * 2 ** (attempt - 1))
                 log.warning("   Loi tam thoi voi %s (%s). Thu lai lan %d/%d sau %.0f giay.",
-                            model, e, lan + 1, toi_da, cho)
-                self._cho(model, "thu_lai", cho, nen_dung, e.loai)
+                            model, e, attempt + 1, max_tries, wait)
+                self._wait(model, "thu_lai", wait, should_stop, e.kind)
 
-    def go_chu(self, duong_dan_audio: str, ch, prompt: str | None = None, nen_dung=None,
-               so_giay_audio: float | None = None, **tuy_chon) -> str:
-        """Nhu go_chu_tho nhung chi tra ve chu."""
-        return trich_van_ban(self.go_chu_tho(duong_dan_audio, ch, prompt, nen_dung,
-                                             so_giay_audio, **tuy_chon))
+    def transcribe(self, audio_path: str, cfg, prompt: str | None = None, should_stop=None,
+                   audio_seconds: float | None = None, **options) -> str:
+        """Nhu transcribe_raw nhung chi tra ve chu."""
+        return extract_text(self.transcribe_raw(audio_path, cfg, prompt, should_stop,
+                                                audio_seconds, **options))
+
+
+# ---------------------------------------------------------------- ten cu (truoc khi doi sang tieng Anh)
+API_GOC = API_ROOT
+PHIEN_BAN = VERSION
+LOI_TAM_THOI = ERR_TEMPORARY
+LOI_QUA_TAI = ERR_OVERLOAD
+LOI_HAN_MUC = ERR_QUOTA
+LOI_BI_CHAN = ERR_BLOCKED
+LOI_MODEL = ERR_MODEL
+LOI_CAU_HINH = ERR_CONFIG
+LOI_KHAC = ERR_OTHER
+CAC_LOI_DOI_MODEL = MODEL_FALLBACK_ERRORS
+BIEN_MOI_TRUONG = ENV_API_KEYS
+ViPhamHanMuc = QuotaViolation
+LoiGoogleAI = GoogleAIError
+DaDung = Stopped
+duong_dan_file_api_key = api_key_file_path
+duong_dan_key_google_ai_transcribe = google_ai_transcribe_key_path
+nguon_api_key = api_key_source
+lay_api_key = get_api_key
+luu_api_key = save_api_key
+che_api_key = mask_api_key
+doan_mime = guess_mime
+la_model_go_chu = is_transcribe_model
+ngu = sleep
+doc_vi_pham = parse_violations
+loi_tu_http = error_from_http
+trich_van_ban = extract_text
+trich_tu = extract_words
+kiem_tra_trang_thai = check_status
+doc_ket_qua = parse_response
+tao_yeu_cau = build_request
+doc_so_token_dau_vao = parse_input_tokens
+DieuTiet = RateLimiter
+dieu_tiet_cua_model = model_rate_limiter
+MayKhach = Client
