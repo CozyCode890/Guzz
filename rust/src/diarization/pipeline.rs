@@ -11,6 +11,7 @@
 use crate::diarization::clustering::{ClusterConfig, EMB_DIM, LinkageMethod, cluster_chunk_embeddings};
 use crate::diarization::fbank::{NUM_BINS, SAMPLE_RATE, compute_fbank_cmvn};
 use ort::environment::Environment;
+#[cfg(windows)]
 use ort::ep::{self, ExecutionProvider};
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
@@ -90,10 +91,21 @@ impl Default for DiarizeParams {
     }
 }
 
+#[derive(Debug)]
 pub enum PipelineError {
     Stopped,
     Env(String),
     Runtime(String),
+}
+
+impl std::fmt::Display for PipelineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PipelineError::Stopped => write!(f, "STOPPED"),
+            PipelineError::Env(m) => write!(f, "ENV_ERROR|{m}"),
+            PipelineError::Runtime(m) => write!(f, "{m}"),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -227,9 +239,18 @@ pub fn detect_gpu_name() -> Option<String> {
 
 static ORT_ENV: OnceLock<Result<(Environment, PathBuf), String>> = OnceLock::new();
 
+#[cfg(windows)]
+const ORT_LIB: &str = "onnxruntime.dll";
+#[cfg(not(windows))]
+const ORT_LIB: &str = "libonnxruntime.so";
+
 pub(crate) fn get_ort_env(runtime_dir: &Path) -> Result<&'static Environment, PipelineError> {
-    let dll_path = runtime_dir.join("onnxruntime.dll");
-    if !dll_path.is_file() {
+    let mut dll_path = runtime_dir.join(ORT_LIB);
+    // Android: libonnxruntime.so của AAR sherpa-onnx nằm trong APK; thư mục lib của app có thì dùng, không thì để trình
+    // nạp tìm theo tên.
+    if cfg!(target_os = "android") && !dll_path.is_file() {
+        dll_path = PathBuf::from(ORT_LIB);
+    } else if !dll_path.is_file() {
         return Err(PipelineError::Env(format!(
             "Không tìm thấy thư viện ONNX Runtime tại: {}. Hãy chạy install.ps1 -Diarization.",
             dll_path.display()
@@ -289,10 +310,16 @@ fn build_single_session(
         .unwrap_or_else(|e| e.recover());
 
     match backend {
+        #[cfg(not(windows))]
+        ActiveBackend::Cuda | ActiveBackend::DirectML => {
+            return Err(format!("{} chỉ có trên Windows", backend.as_str()));
+        }
+        #[cfg(windows)]
         ActiveBackend::Cuda => {
             let ep = ep::CUDA::default().with_device_id(0);
             ep.register(&mut builder).map_err(|e| format!("CUDA không khả dụng: {e}"))?;
         }
+        #[cfg(windows)]
         ActiveBackend::DirectML => {
             builder = builder.with_memory_pattern(false).unwrap_or_else(|e| e.recover());
             builder = builder.with_parallel_execution(false).unwrap_or_else(|e| e.recover());
@@ -346,6 +373,12 @@ fn build_sessions(
                 (ActiveBackend::Cpu, true),
             ]
         }
+    };
+    // Android / Linux: chỉ CPU (không có CUDA / DirectML).
+    #[cfg(not(windows))]
+    let candidates: Vec<(ActiveBackend, bool)> = {
+        let _ = candidates;
+        vec![(ActiveBackend::Cpu, true)]
     };
 
     let build_cpu_pool = |model: &Path| -> Result<Vec<Session>, String> {
@@ -1150,142 +1183,152 @@ where
         feats: Vec<f32>,
     }
 
-    // Extract waveforms + compute 80-dim Fbank across all CPU cores in parallel!
-    let slot_meta: Vec<(u16, u16, Option<(usize, Vec<f32>)>)> = (0..(num_chunks * 3))
-        .into_par_iter()
-        .map(|slot_idx| {
-            let c = slot_idx / 3;
-            let s = slot_idx % 3;
-            let (act, cln, wav) = extract_speaker_waveform(samples, c * step_samples, &seg_binary[c], s);
-            let fbank = if wav.len() >= 400 {
-                compute_fbank_cmvn(&wav)
-            } else {
-                None
-            };
-            (act, cln, fbank)
-        })
-        .collect();
-
+    // Tính fbank + embedding theo lô [`slot_window_chunks`] cửa sổ thay vì cả bài một lượt: mỗi cặp (cửa sổ, người nói)
+    // giữ ~320 KB fbank, bài 68 phút ~12 nghìn cặp thành vài GB (máy ảo Android 4 GB hết cả RAM lẫn swap). Mỗi cặp tính
+    // độc lập (đường CPU chạy từng cặp, không ghép lô, không đệm) nên embedding không đổi; đường GPU ghép lô trong
+    // từng lô cửa sổ, mỗi cặp vẫn đệm tới bucket theo độ dài của chính nó.
+    let window_chunks = slot_window_chunks();
+    let total_slots = num_chunks * 3;
     let mut active_frame_counts = vec![[0u16; 3]; num_chunks];
     let mut clean_frame_counts = vec![[0u16; 3]; num_chunks];
-    let mut tasks = Vec::new();
+    let mut embeddings: Vec<Option<[f32; EMB_DIM]>> = vec![None; total_slots];
+    control_cb("embeddings", 0, total_slots.max(1))?;
 
-    for (slot_idx, (act, cln, fbank_opt)) in slot_meta.into_iter().enumerate() {
-        let c = slot_idx / 3;
-        let s = slot_idx % 3;
-        active_frame_counts[c][s] = act;
-        clean_frame_counts[c][s] = cln;
-        if let Some((nf, feats)) = fbank_opt {
-            tasks.push(FbankTask {
-                slot_idx,
-                num_frames: nf,
-                feats,
-            });
-        }
-    }
+    let mut win_start = 0usize;
+    while win_start < num_chunks {
+        let win_end = (win_start + window_chunks).min(num_chunks);
+        // Extract waveforms + compute 80-dim Fbank across all CPU cores in parallel (một lô cửa sổ).
+        let slot_meta: Vec<(u16, u16, Option<(usize, Vec<f32>)>)> = (win_start * 3..win_end * 3)
+            .into_par_iter()
+            .map(|slot_idx| {
+                let c = slot_idx / 3;
+                let s = slot_idx % 3;
+                let (act, cln, wav) = extract_speaker_waveform(samples, c * step_samples, &seg_binary[c], s);
+                let fbank = if wav.len() >= 400 {
+                    compute_fbank_cmvn(&wav)
+                } else {
+                    None
+                };
+                (act, cln, fbank)
+            })
+            .collect();
 
-    let total_tasks = tasks.len();
-    control_cb("embeddings", 0, total_tasks.max(1))?;
-
-    let mut embeddings: Vec<Option<[f32; EMB_DIM]>> = vec![None; num_chunks * 3];
-
-    if !tasks.is_empty() {
-        if loaded.emb_sessions.len() > 1 {
-            // Multi-session parallel CPU execution (either pure CPU mode or hybrid GPU-seg + parallel CPU-emb)
-            let n_workers = loaded.emb_sessions.len();
-            let chunk_sz = tasks.len().div_ceil(n_workers);
-            let results: Result<Vec<Vec<(usize, [f32; EMB_DIM])>>, String> = loaded
-                .emb_sessions
-                .par_iter_mut()
-                .enumerate()
-                .map(|(wi, session)| {
-                    let a = (wi * chunk_sz).min(tasks.len());
-                    let b = (a + chunk_sz).min(tasks.len());
-                    let mut out = Vec::with_capacity(b.saturating_sub(a));
-                    for task in &tasks[a..b] {
-                        let t = TensorRef::from_array_view(([1usize, task.num_frames, NUM_BINS], &task.feats[..]))
-                            .map_err(|e| e.to_string())?;
-                        let res = session.run(ort::inputs![t]).map_err(|e| e.to_string())?;
-                        let (_, data) = res[0].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
-                        let mut arr = [0.0f32; EMB_DIM];
-                        arr.copy_from_slice(&data[..EMB_DIM]);
-                        out.push((task.slot_idx, arr));
-                    }
-                    Ok(out)
-                })
-                .collect();
-
-            for part in results.map_err(PipelineError::Runtime)? {
-                for (slot_idx, arr) in part {
-                    embeddings[slot_idx] = Some(arr);
-                }
+        let mut tasks = Vec::new();
+        for (k, (act, cln, fbank_opt)) in slot_meta.into_iter().enumerate() {
+            let slot_idx = win_start * 3 + k;
+            let c = slot_idx / 3;
+            let s = slot_idx % 3;
+            active_frame_counts[c][s] = act;
+            clean_frame_counts[c][s] = cln;
+            if let Some((nf, feats)) = fbank_opt {
+                tasks.push(FbankTask {
+                    slot_idx,
+                    num_frames: nf,
+                    feats,
+                });
             }
-            control_cb("embeddings", total_tasks, total_tasks)?;
-        } else {
-            // Sort by frame length so batched items have nearly identical length & fixed DirectML bucket shapes!
-            tasks.sort_by_key(|t| t.num_frames);
-            let emb_batch = params.emb_batch_size.max(1);
-            let mut batch_fbank_buf: Vec<f32> = Vec::new();
-            let mut done = 0usize;
+        }
+        let total_tasks = tasks.len();
 
-            while done < total_tasks {
-                // Group up to `emb_batch` items sharing the same bucket length
-                let first_bucket = if emb_batch == 1 {
-                    tasks[done].num_frames
-                } else {
-                    bucket_frame_len(tasks[done].num_frames)
-                };
-                let mut end = done + 1;
-                while end < total_tasks && (end - done) < emb_batch {
-                    if bucket_frame_len(tasks[end].num_frames) != first_bucket {
-                        break;
+        if !tasks.is_empty() {
+            if loaded.emb_sessions.len() > 1 {
+                // Multi-session parallel CPU execution (either pure CPU mode or hybrid GPU-seg + parallel CPU-emb)
+                let n_workers = loaded.emb_sessions.len();
+                let chunk_sz = tasks.len().div_ceil(n_workers);
+                let results: Result<Vec<Vec<(usize, [f32; EMB_DIM])>>, String> = loaded
+                    .emb_sessions
+                    .par_iter_mut()
+                    .enumerate()
+                    .map(|(wi, session)| {
+                        let a = (wi * chunk_sz).min(tasks.len());
+                        let b = (a + chunk_sz).min(tasks.len());
+                        let mut out = Vec::with_capacity(b.saturating_sub(a));
+                        for task in &tasks[a..b] {
+                            let t = TensorRef::from_array_view(([1usize, task.num_frames, NUM_BINS], &task.feats[..]))
+                                .map_err(|e| e.to_string())?;
+                            let res = session.run(ort::inputs![t]).map_err(|e| e.to_string())?;
+                            let (_, data) = res[0].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+                            let mut arr = [0.0f32; EMB_DIM];
+                            arr.copy_from_slice(&data[..EMB_DIM]);
+                            out.push((task.slot_idx, arr));
+                        }
+                        Ok(out)
+                    })
+                    .collect();
+
+                for part in results.map_err(PipelineError::Runtime)? {
+                    for (slot_idx, arr) in part {
+                        embeddings[slot_idx] = Some(arr);
                     }
-                    end += 1;
                 }
-                let cur_b = end - done;
-                let run_b = if backend == ActiveBackend::DirectML && emb_batch > 1 && cur_b < emb_batch && total_tasks >= emb_batch {
-                    emb_batch
-                } else {
-                    cur_b
-                };
+            } else {
+                // Sort by frame length so batched items have nearly identical length & fixed DirectML bucket shapes!
+                tasks.sort_by_key(|t| t.num_frames);
+                let emb_batch = params.emb_batch_size.max(1);
+                let mut batch_fbank_buf: Vec<f32> = Vec::new();
+                let mut done = 0usize;
 
-                let needed = run_b * first_bucket * NUM_BINS;
-                if batch_fbank_buf.len() < needed {
-                    batch_fbank_buf.resize(needed, 0.0);
-                }
-                let stride = first_bucket * NUM_BINS;
-                for bi in 0..run_b {
-                    let dst = &mut batch_fbank_buf[bi * stride..(bi + 1) * stride];
-                    if bi < cur_b {
-                        let task = &tasks[done + bi];
-                        tile_fbank_into(&task.feats, task.num_frames, first_bucket, dst);
+                while done < total_tasks {
+                    // Group up to `emb_batch` items sharing the same bucket length
+                    let first_bucket = if emb_batch == 1 {
+                        tasks[done].num_frames
                     } else {
-                        dst.fill(0.0);
+                        bucket_frame_len(tasks[done].num_frames)
+                    };
+                    let mut end = done + 1;
+                    while end < total_tasks && (end - done) < emb_batch {
+                        if bucket_frame_len(tasks[end].num_frames) != first_bucket {
+                            break;
+                        }
+                        end += 1;
                     }
-                }
+                    let cur_b = end - done;
+                    let run_b = if backend == ActiveBackend::DirectML && emb_batch > 1 && cur_b < emb_batch && total_tasks >= emb_batch {
+                        emb_batch
+                    } else {
+                        cur_b
+                    };
 
-                let input_tensor =
-                    TensorRef::from_array_view(([run_b, first_bucket, NUM_BINS], &batch_fbank_buf[..needed]))
+                    let needed = run_b * first_bucket * NUM_BINS;
+                    if batch_fbank_buf.len() < needed {
+                        batch_fbank_buf.resize(needed, 0.0);
+                    }
+                    let stride = first_bucket * NUM_BINS;
+                    for bi in 0..run_b {
+                        let dst = &mut batch_fbank_buf[bi * stride..(bi + 1) * stride];
+                        if bi < cur_b {
+                            let task = &tasks[done + bi];
+                            tile_fbank_into(&task.feats, task.num_frames, first_bucket, dst);
+                        } else {
+                            dst.fill(0.0);
+                        }
+                    }
+
+                    let input_tensor =
+                        TensorRef::from_array_view(([run_b, first_bucket, NUM_BINS], &batch_fbank_buf[..needed]))
+                            .map_err(|e| PipelineError::Runtime(e.to_string()))?;
+                    let outputs = loaded.emb_sessions[0]
+                        .run(ort::inputs![input_tensor])
+                        .map_err(|e| PipelineError::Runtime(format!("Lỗi chạy model embedding: {e}")))?;
+
+                    let (_, emb_data) = outputs[0]
+                        .try_extract_tensor::<f32>()
                         .map_err(|e| PipelineError::Runtime(e.to_string()))?;
-                let outputs = loaded.emb_sessions[0]
-                    .run(ort::inputs![input_tensor])
-                    .map_err(|e| PipelineError::Runtime(format!("Lỗi chạy model embedding: {e}")))?;
 
-                let (_, emb_data) = outputs[0]
-                    .try_extract_tensor::<f32>()
-                    .map_err(|e| PipelineError::Runtime(e.to_string()))?;
+                    for bi in 0..cur_b {
+                        let mut arr = [0.0f32; EMB_DIM];
+                        arr.copy_from_slice(&emb_data[bi * EMB_DIM..(bi + 1) * EMB_DIM]);
+                        embeddings[tasks[done + bi].slot_idx] = Some(arr);
+                    }
+                    drop(outputs);
 
-                for bi in 0..cur_b {
-                    let mut arr = [0.0f32; EMB_DIM];
-                    arr.copy_from_slice(&emb_data[bi * EMB_DIM..(bi + 1) * EMB_DIM]);
-                    embeddings[tasks[done + bi].slot_idx] = Some(arr);
+                    done = end;
                 }
-                drop(outputs);
-
-                done = end;
-                control_cb("embeddings", done, total_tasks)?;
             }
         }
+
+        control_cb("embeddings", win_end * 3, total_slots.max(1))?;
+        win_start = win_end;
     }
 
     // -------------------------------------------------------------------------
@@ -1309,9 +1352,47 @@ where
     finish_clustering_and_reconstruct(&extracted, params, t0, control_cb)
 }
 
+/// Số cửa sổ (chunk 10 s) tính fbank + embedding mỗi lô; ~64 × 3 × 320 KB ≈ 60 MB fbank lúc nhiều nhất.
+/// `GUZZ_DIAR_WINDOW_CHUNKS` đổi được (test so với chạy cả bài một lượt).
+fn slot_window_chunks() -> usize {
+    std::env::var("GUZZ_DIAR_WINDOW_CHUNKS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(64)
+}
+
 pub fn parse_linkage(name: &str) -> LinkageMethod {
     match name.trim().to_ascii_lowercase().as_str() {
         "average" | "upgma" | "cosine" => LinkageMethod::Average,
         _ => LinkageMethod::Centroid,
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use crate::diarization::{build_params, diarize_samples_core};
+    use crate::dsp::read_audio::decode_file_rust;
+
+    /// Tính embedding theo lô cửa sổ phải ra đúng kết quả như cả bài một lượt (đường CPU). Cần âm thanh thật và ONNX
+    /// Runtime: GUZZ_DIAR_TEST_AUDIO, GUZZ_DIAR_RUNTIME (thư mục onnxruntime.dll), GUZZ_DIAR_SEG, GUZZ_DIAR_EMB.
+    ///   cargo test --release --lib window_tests -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn windowed_embeddings_match_whole_file() {
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("thiếu {k}"));
+        let samples = decode_file_rust(&env("GUZZ_DIAR_TEST_AUDIO"), 16_000, None).expect("giải mã được");
+        let params = build_params(
+            &env("GUZZ_DIAR_RUNTIME"), &env("GUZZ_DIAR_SEG"), &env("GUZZ_DIAR_EMB"), None, "cpu", 0, 0.1, 0.72, 0.20, 12,
+            0, 0, 0, "centroid", true, 0.0, 0.0, 16,
+        );
+        let run = |w: &str| {
+            // Test chạy một mình (ignored), đặt biến môi trường trước mỗi lượt.
+            unsafe { std::env::set_var("GUZZ_DIAR_WINDOW_CHUNKS", w) };
+            let text = diarize_samples_core(&samples, &params, &|| false, &|_, _| {}).expect("tách giọng chạy được");
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            (v["so_nguoi"].clone(), v["doan"].clone())
+        };
+        let whole = run("100000000");
+        let windowed = run("64");
+        let n = whole.1.as_array().map(|a| a.len()).unwrap_or(0);
+        println!("cả bài: {} người, {n} đoạn", whole.0);
+        assert_eq!(whole, windowed);
     }
 }

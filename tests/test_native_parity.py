@@ -24,7 +24,9 @@ SEC = 40
 #   boost_and_normalize trung tung bit. 1e-7 = vai ULP float32, nho hon ~300 lan buoc
 #   luong tu 16-bit (3e-5) nen khong doi gi trong file ghi ra.
 ATOL_F32 = 1e-7
-# - reduce_noise tra float64: lech lon nhat do duoc 7.8e-16 (lam tron FFT/cong don).
+# - reduce_noise: ban Python tra float64, ban Rust tinh float64 roi tra float32 (clean_audio ep
+#   float32 ngay sau do). Truoc khi lam tron, hai ban lech lon nhat 7.8e-16 (lam tron FFT/cong
+#   don); so ban Rust voi ban Python da lam tron ve float32, do duoc trung tung bit.
 ATOL_F64 = 1e-12
 # - Vung ghim cua suppress_transients (giay, dB): lech lon nhat do duoc 8.9e-16.
 ATOL_REGIONS = 1e-9
@@ -91,7 +93,8 @@ class NativeParity(unittest.TestCase):
     def test_reduce_noise(self):
         a, b = self.run_both(audio_processing, "reduce_noise", SR, noise_sample_sec=2.0,
                              prop_decrease=0.85)
-        np.testing.assert_allclose(b, a, rtol=0, atol=ATOL_F64)
+        self.assertEqual(b.dtype, np.float32)
+        np.testing.assert_allclose(b, a.astype(np.float32), rtol=0, atol=ATOL_F64)
 
     def test_level_loudness(self):
         a, b = self.run_both(audio_processing, "level_loudness", SR, window_sec=3.0)

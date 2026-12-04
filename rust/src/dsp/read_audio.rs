@@ -8,12 +8,13 @@
 //!
 //! Returns `None` when a format/codec/track is unsupported so Python seamlessly falls back to ffmpeg.
 
-use numpy::IntoPyArray;
-use pyo3::prelude::*;
 use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::fs::File;
-use std::time::Instant;
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
 use symphonia::core::audio::{AudioBufferRef, Signal};
 use symphonia::core::codecs::{
     CODEC_TYPE_AAC, CODEC_TYPE_MP3, CODEC_TYPE_VORBIS, CodecParameters, CodecType, DecoderOptions,
@@ -23,6 +24,104 @@ use symphonia::core::formats::{FormatOptions, Packet};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+
+/// Nguồn cần giải mã: đường dẫn (bản PC, tệp trên Android có quyền đọc) hoặc tệp đã mở sẵn (Android: bộ mô tả tệp của
+/// content:// do Kotlin mở, không có đường dẫn để `File::open`).
+pub enum DecodeInput<'a> {
+    Path(&'a str),
+    /// [ext_hint]: đuôi tệp (không cần dấu chấm) lấy từ tên / MIME, để bộ dò định dạng thử đúng định dạng trước.
+    File { file: File, ext_hint: Option<&'a str> },
+}
+
+/// Móc kiểm dừng / báo tiến độ. Chỉ được gọi trên luồng đã gọi [decode_input_rust] (luồng JNI gắn sẵn JVM), không bao
+/// giờ từ luồng rayon.
+pub trait DecodeHooks {
+    fn should_stop(&self) -> bool;
+    /// [fraction] trong [0, 1], thô (vài mốc + phần song song đã xong).
+    fn on_progress(&self, fraction: f64);
+}
+
+/// Người dùng Dừng giữa lúc giải mã (khác `None` = "không hỗ trợ, dùng bộ giải mã khác").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeStopped;
+
+/// Cờ dừng và đếm phần song song đã xong, chia sẻ giữa luồng gọi (hỏi dừng, báo tiến độ) và các luồng rayon.
+#[derive(Default)]
+struct ParCtl {
+    cancel: AtomicBool,
+    decode_done: AtomicUsize,
+    decode_total: AtomicUsize,
+    resample_done: AtomicUsize,
+    resample_total: AtomicUsize,
+}
+
+impl ParCtl {
+    #[inline]
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// Phần đã xong của khâu song song: giải mã nặng hơn resample nhiều nên tính 80 / 20.
+    fn fraction(&self) -> f64 {
+        fn ratio(done: &AtomicUsize, total: &AtomicUsize) -> f64 {
+            let t = total.load(Ordering::Relaxed);
+            if t == 0 {
+                0.0
+            } else {
+                (done.load(Ordering::Relaxed) as f64 / t as f64).min(1.0)
+            }
+        }
+        0.8 * ratio(&self.decode_done, &self.decode_total) + 0.2 * ratio(&self.resample_done, &self.resample_total)
+    }
+}
+
+/// Chu kỳ luồng gọi hỏi dừng / báo tiến độ trong lúc các luồng rayon giải mã.
+const HOOK_POLL: Duration = Duration::from_millis(200);
+
+/// Chạy [work] (phần song song) và, nếu có [hooks], để luồng gọi hỏi dừng / báo tiến độ trong lúc chờ: callback của
+/// Kotlin chỉ gọi được từ luồng đã gắn JVM, nên [work] chạy ở luồng phụ (rayon lấy luồng từ pool chung như cũ), luồng
+/// gọi chỉ chờ. Không có [hooks] (bản PC) thì chạy thẳng như trước.
+fn run_parallel<T: Send>(
+    hooks: Option<&dyn DecodeHooks>,
+    ctl: &ParCtl,
+    base: f64,
+    work: impl FnOnce() -> T + Send,
+) -> T {
+    let Some(h) = hooks else {
+        return work();
+    };
+    std::thread::scope(|s| {
+        let (tx, rx) = channel::<()>();
+        let handle = s.spawn(move || {
+            let r = work();
+            let _ = tx.send(());
+            r
+        });
+        let mut stop_asked = false;
+        loop {
+            match rx.recv_timeout(HOOK_POLL) {
+                Err(RecvTimeoutError::Timeout) => {
+                    if stop_asked {
+                        continue;
+                    }
+                    if h.should_stop() {
+                        // Các luồng rayon thấy cờ ở gói kế tiếp và bỏ dở; vẫn chờ chúng thoát hẳn rồi mới trả về.
+                        stop_asked = true;
+                        ctl.cancel.store(true, Ordering::Relaxed);
+                    } else {
+                        h.on_progress(base + (1.0 - base) * ctl.fraction());
+                    }
+                }
+                // Xong (Ok) hoặc luồng phụ panic (kênh đóng): join bên dưới.
+                _ => break,
+            }
+        }
+        match handle.join() {
+            Ok(r) => r,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    })
+}
 
 /// Convert any Symphonia AudioBufferRef into mono f32 samples in [-1, 1] and append to `dst`,
 /// applying packet trim_start / trim_end when non-zero.
@@ -718,6 +817,7 @@ fn decode_mp4_aac_parallel(
     idx: &Mp4SampleIndex,
     src_sr: u32,
     target_sr: u32,
+    ctl: &ParCtl,
 ) -> Option<Vec<f32>> {
     let n_pkts = idx.samples.len();
     if n_pkts < 256 || codec_params.codec != CODEC_TYPE_AAC {
@@ -779,9 +879,10 @@ fn decode_mp4_aac_parallel(
     let halo_pkts = 2usize;
     let warm = 2usize;
 
-    let chunk_outputs: Option<Vec<Vec<f32>>> = (0..n_chunks)
-        .into_par_iter()
-        .map(|ci| {
+    // Giải mã và resample gộp trong cùng một phần: đếm cả hai cùng lúc.
+    ctl.decode_total.store(n_chunks, Ordering::Relaxed);
+    ctl.resample_total.store(n_chunks, Ordering::Relaxed);
+    let decode_chunk = |ci: usize| -> Option<Vec<f32>> {
             let p_start = ci * pkts_per_chunk;
             if p_start >= n_pkts {
                 return Some(Vec::new());
@@ -830,6 +931,9 @@ fn decode_mp4_aac_parallel(
             let n_keep = keep_end_pkt - keep_start_pkt;
             let mut local_mono = Vec::with_capacity(n_keep * frame_len);
             for pi in keep_start_pkt..keep_end_pkt {
+                if ctl.cancelled() {
+                    return None;
+                }
                 let s = idx.samples[pi];
                 let pkt = Packet::new_from_slice(track_id, 0, frame_len as u64, &bytes[s.offset..s.offset + s.size]);
                 match dec.decode(&pkt) {
@@ -882,6 +986,17 @@ fn decode_mp4_aac_parallel(
                     out_end,
                 ))
             }
+    };
+    let chunk_outputs: Option<Vec<Vec<f32>>> = (0..n_chunks)
+        .into_par_iter()
+        .map(|ci| {
+            if ctl.cancelled() {
+                return None;
+            }
+            let r = decode_chunk(ci);
+            ctl.decode_done.fetch_add(1, Ordering::Relaxed);
+            ctl.resample_done.fetch_add(1, Ordering::Relaxed);
+            r
         })
         .collect();
 
@@ -895,18 +1010,82 @@ fn decode_mp4_aac_parallel(
 }
 
 /// Decode and resample a file in pure Rust. Returns `None` if unsupported (caller falls back to ffmpeg).
-pub(crate) fn decode_file_rust(path: &str, target_sr: u32, track_idx: Option<usize>) -> Option<Vec<f32>> {
+pub fn decode_file_rust(path: &str, target_sr: u32, track_idx: Option<usize>) -> Option<Vec<f32>> {
+    // Không móc nên không thể bị Dừng: Err không xảy ra.
+    decode_input_rust(DecodeInput::Path(path), target_sr, track_idx, None)
+        .ok()
+        .flatten()
+}
+
+/// Ngưỡng đọc cả tệp vào RAM (đường nhanh MP4 cần cả tệp); lớn hơn thì đọc dần từ tệp.
+const IN_MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
+
+/// Như [decode_file_rust] nhưng nhận cả tệp đã mở (Android: bộ mô tả tệp) và móc dừng / tiến độ. `Ok(None)` = không hỗ
+/// trợ (nơi gọi dùng bộ giải mã khác), `Err(DecodeStopped)` = [hooks] báo dừng. Toán giải mã / resample giữ nguyên.
+pub fn decode_input_rust(
+    input: DecodeInput<'_>,
+    target_sr: u32,
+    track_idx: Option<usize>,
+    hooks: Option<&dyn DecodeHooks>,
+) -> Result<Option<Vec<f32>>, DecodeStopped> {
+    // `?` của bản cũ trên Option: không hỗ trợ thì trả Ok(None).
+    macro_rules! some {
+        ($e:expr) => {
+            match $e {
+                Some(v) => v,
+                None => return Ok(None),
+            }
+        };
+    }
+    // Mốc thô trên luồng gọi: hỏi dừng rồi báo tiến độ.
+    let checkpoint = |fraction: f64| -> Result<(), DecodeStopped> {
+        if let Some(h) = hooks {
+            if h.should_stop() {
+                return Err(DecodeStopped);
+            }
+            h.on_progress(fraction);
+        }
+        Ok(())
+    };
+
     let dbg = std::env::var_os("GUZZ_DECODE_TIMING").is_some();
     let t0 = Instant::now();
-    let file = File::open(path).ok()?;
-    let file_len = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
-    let owned_bytes: Option<Vec<u8>> = if file_len <= 512 * 1024 * 1024 {
-        drop(file);
-        Some(std::fs::read(path).ok()?)
-    } else {
-        None
+    let hint_ext: Option<String> = match &input {
+        DecodeInput::Path(path) => std::path::Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_owned),
+        DecodeInput::File { ext_hint, .. } => ext_hint
+            .map(|e| e.trim_start_matches('.').to_owned())
+            .filter(|e| !e.is_empty()),
+    };
+    let (owned_bytes, stream_file): (Option<Vec<u8>>, Option<File>) = match input {
+        DecodeInput::Path(path) => {
+            let file = some!(File::open(path).ok());
+            let file_len = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+            if file_len <= IN_MEMORY_LIMIT {
+                drop(file);
+                (Some(some!(std::fs::read(path).ok())), None)
+            } else {
+                (None, Some(file))
+            }
+        }
+        DecodeInput::File { mut file, .. } => {
+            let file_len = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+            // fd dup từ Kotlin chung vị trí đọc với bản gốc: về đầu tệp cho chắc.
+            let _ = file.seek(SeekFrom::Start(0));
+            if file_len <= IN_MEMORY_LIMIT {
+                let mut bytes = Vec::new();
+                some!(bytes.try_reserve_exact(file_len as usize).ok());
+                some!(file.read_to_end(&mut bytes).ok());
+                (Some(bytes), None)
+            } else {
+                (None, Some(file))
+            }
+        }
     };
     let t_io = t0.elapsed();
+    checkpoint(0.05)?;
 
     let mss = match owned_bytes {
         Some(ref b) => {
@@ -915,26 +1094,29 @@ pub(crate) fn decode_file_rust(path: &str, target_sr: u32, track_idx: Option<usi
             let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(b.as_slice());
             MediaSourceStream::new(Box::new(SharedBytesSource { data: arc, pos: 0 }), Default::default())
         }
-        None => MediaSourceStream::new(Box::new(File::open(path).ok()?), Default::default()),
+        None => MediaSourceStream::new(Box::new(some!(stream_file)), Default::default()),
     };
 
     let mut hint = Hint::new();
-    if let Some(ext) = std::path::Path::new(path).extension().and_then(|e| e.to_str()) {
+    if let Some(ref ext) = hint_ext {
         hint.with_extension(ext);
     }
 
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions {
-                enable_gapless: true,
-                ..Default::default()
-            },
-            &MetadataOptions::default(),
-        )
-        .ok()?;
+    let probed = some!(
+        symphonia::default::get_probe()
+            .format(
+                &hint,
+                mss,
+                &FormatOptions {
+                    enable_gapless: true,
+                    ..Default::default()
+                },
+                &MetadataOptions::default(),
+            )
+            .ok()
+    );
     let t_probe = t0.elapsed();
+    checkpoint(0.1)?;
 
     let mut format = probed.format;
 
@@ -949,34 +1131,45 @@ pub(crate) fn decode_file_rust(path: &str, target_sr: u32, track_idx: Option<usi
         .collect();
 
     if audio_tracks.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let chosen_idx = track_idx.unwrap_or(0);
-    let (track_id, codec_params) = audio_tracks.get(chosen_idx)?.clone();
-    let src_sr = codec_params.sample_rate?;
+    let (track_id, codec_params) = some!(audio_tracks.get(chosen_idx)).clone();
+    let src_sr = some!(codec_params.sample_rate);
     if src_sr == 0 || target_sr == 0 {
-        return None;
+        return Ok(None);
     }
 
     let codec_registry = symphonia::default::get_codecs();
-    let _probe_dec = codec_registry
-        .make(&codec_params, &DecoderOptions::default())
-        .ok()?;
+    let _probe_dec = some!(
+        codec_registry
+            .make(&codec_params, &DecoderOptions::default())
+            .ok()
+    );
 
     // Fast path for ISO BMFF (.m4a / .mp4) with AAC-LC when file bytes are in RAM
     if let Some(ref raw_bytes) = owned_bytes {
         if codec_params.codec == CODEC_TYPE_AAC {
             if let Some(mp4_idx) = index_mp4_track_fast(raw_bytes, chosen_idx) {
                 let t_idx = t0.elapsed();
-                if let Some(out) = decode_mp4_aac_parallel(
-                    raw_bytes,
-                    track_id,
-                    &codec_params,
-                    &mp4_idx,
-                    src_sr,
-                    target_sr,
-                ) {
+                checkpoint(0.12)?;
+                let ctl = ParCtl::default();
+                let fast = run_parallel(hooks, &ctl, 0.12, || {
+                    decode_mp4_aac_parallel(
+                        raw_bytes,
+                        track_id,
+                        &codec_params,
+                        &mp4_idx,
+                        src_sr,
+                        target_sr,
+                        &ctl,
+                    )
+                });
+                if ctl.cancelled() {
+                    return Err(DecodeStopped);
+                }
+                if let Some(out) = fast {
                     if dbg {
                         let t_end = t0.elapsed();
                         eprintln!(
@@ -989,7 +1182,10 @@ pub(crate) fn decode_file_rust(path: &str, target_sr: u32, track_idx: Option<usi
                             mp4_idx.samples.len()
                         );
                     }
-                    return Some(out);
+                    if let Some(h) = hooks {
+                        h.on_progress(1.0);
+                    }
+                    return Ok(Some(out));
                 }
             }
         }
@@ -997,7 +1193,17 @@ pub(crate) fn decode_file_rust(path: &str, target_sr: u32, track_idx: Option<usi
 
     // Generic Symphonia demux + parallel decode fallback (MP3, FLAC, WAV, OGG, ALAC, short files)
     let mut packets: Vec<Packet> = Vec::new();
+    let mut demuxed = 0usize;
     loop {
+        // Tách gói chạy trên luồng gọi: hỏi dừng thưa (mỗi 4096 gói) để bài dài vẫn Dừng được giữa chừng.
+        demuxed += 1;
+        if demuxed % 4096 == 0 {
+            if let Some(h) = hooks {
+                if h.should_stop() {
+                    return Err(DecodeStopped);
+                }
+            }
+        }
         match format.next_packet() {
             Ok(pkt) => {
                 if pkt.track_id() == track_id {
@@ -1009,18 +1215,25 @@ pub(crate) fn decode_file_rust(path: &str, target_sr: u32, track_idx: Option<usi
             {
                 break;
             }
-            Err(SymphoniaError::ResetRequired) => return None,
-            Err(_) => return None,
+            Err(SymphoniaError::ResetRequired) => return Ok(None),
+            Err(_) => return Ok(None),
         }
     }
     let t_demux = t0.elapsed();
 
     if packets.is_empty() {
-        return None;
+        return Ok(None);
     }
+    checkpoint(0.25)?;
 
     let warm = warm_packets_for_codec(codec_params.codec);
-    let out = decode_and_resample_two_pass(&packets, &codec_params, src_sr, target_sr, warm);
+    let ctl = ParCtl::default();
+    let out = run_parallel(hooks, &ctl, 0.25, || {
+        decode_and_resample_two_pass(&packets, &codec_params, src_sr, target_sr, warm, &ctl)
+    });
+    if ctl.cancelled() {
+        return Err(DecodeStopped);
+    }
     if dbg {
         let t_end = t0.elapsed();
         eprintln!(
@@ -1033,7 +1246,12 @@ pub(crate) fn decode_file_rust(path: &str, target_sr: u32, track_idx: Option<usi
             packets.len()
         );
     }
-    out
+    if out.is_some() {
+        if let Some(h) = hooks {
+            h.on_progress(1.0);
+        }
+    }
+    Ok(out)
 }
 
 struct SharedBytesSource {
@@ -1087,15 +1305,20 @@ fn decode_and_resample_two_pass(
     src_sr: u32,
     target_sr: u32,
     warm: usize,
+    ctl: &ParCtl,
 ) -> Option<Vec<f32>> {
     let n_pkts = packets.len();
     let hw = rayon::current_num_threads().max(1);
     let n_chunks = if n_pkts >= 128 { (hw * 2).min(n_pkts / 32).max(1) } else { 1 };
     let pkts_per_chunk = n_pkts.div_ceil(n_chunks);
+    ctl.decode_total.store(n_chunks, Ordering::Relaxed);
 
     let decoded_chunks: Option<Vec<Vec<f32>>> = (0..n_chunks)
         .into_par_iter()
         .map(|ci| {
+            if ctl.cancelled() {
+                return None;
+            }
             let p_start = ci * pkts_per_chunk;
             if p_start >= n_pkts {
                 return Some(Vec::new());
@@ -1110,6 +1333,9 @@ fn decode_and_resample_two_pass(
             }
             let mut out = Vec::with_capacity((p_end - p_start) * 1024);
             for pi in p_start..p_end {
+                if ctl.cancelled() {
+                    return None;
+                }
                 let pkt = &packets[pi];
                 match dec.decode(pkt) {
                     Ok(buf) => {
@@ -1124,6 +1350,7 @@ fn decode_and_resample_two_pass(
                     Err(_) => return None,
                 }
             }
+            ctl.decode_done.fetch_add(1, Ordering::Relaxed);
             Some(out)
         })
         .collect();
@@ -1147,6 +1374,7 @@ fn decode_and_resample_two_pass(
     let is_exact_decim = src_sr % target_sr == 0;
     let out_chunks = (hw * 2).min(total_out.div_ceil(32_768)).max(1);
     let step_out = total_out.div_ceil(out_chunks);
+    ctl.resample_total.store(out_chunks, Ordering::Relaxed);
 
     let resampled_parts: Vec<Vec<f32>> = if is_exact_decim {
         let ratio = (src_sr / target_sr) as usize;
@@ -1154,9 +1382,15 @@ fn decode_and_resample_two_pass(
         (0..out_chunks)
             .into_par_iter()
             .map(|ci| {
+                // Dừng: bỏ các phần chưa làm; kết quả dở bị bỏ ở dưới.
+                if ctl.cancelled() {
+                    return Vec::new();
+                }
                 let a = ci * step_out;
                 let b = (a + step_out).min(total_out);
-                resample_segment_decimate(&mono, 0, total_src as isize, ratio, &kernel, a, b)
+                let r = resample_segment_decimate(&mono, 0, total_src as isize, ratio, &kernel, a, b);
+                ctl.resample_done.fetch_add(1, Ordering::Relaxed);
+                r
             })
             .collect()
     } else {
@@ -1164,37 +1398,24 @@ fn decode_and_resample_two_pass(
         (0..out_chunks)
             .into_par_iter()
             .map(|ci| {
+                if ctl.cancelled() {
+                    return Vec::new();
+                }
                 let a = ci * step_out;
                 let b = (a + step_out).min(total_out);
-                resample_segment_poly(&mono, 0, total_src as isize, src_sr, target_sr, &table, a, b)
+                let r = resample_segment_poly(&mono, 0, total_src as isize, src_sr, target_sr, &table, a, b);
+                ctl.resample_done.fetch_add(1, Ordering::Relaxed);
+                r
             })
             .collect()
     };
+    if ctl.cancelled() {
+        return None;
+    }
 
     let mut result = Vec::with_capacity(total_out);
     for part in resampled_parts {
         result.extend_from_slice(&part);
     }
     Some(result)
-}
-
-#[pyfunction]
-#[pyo3(signature = (path, sr = 16000, track = None))]
-pub(crate) fn read_audio<'py>(
-    py: Python<'py>,
-    path: &str,
-    sr: i64,
-    track: Option<i64>,
-) -> PyResult<Option<Py<numpy::PyArray1<f32>>>> {
-    if sr <= 0 {
-        return Ok(None);
-    }
-    let track_idx = match track {
-        None => None,
-        Some(t) if t >= 0 => Some(t as usize),
-        Some(_) => return Ok(None),
-    };
-    let path_owned = path.to_string();
-    let samples = py.detach(|| decode_file_rust(&path_owned, sr as u32, track_idx));
-    Ok(samples.map(|v| numpy::ndarray::Array1::from(v).into_pyarray(py).unbind()))
 }
