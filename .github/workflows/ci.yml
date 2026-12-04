@@ -82,7 +82,7 @@ jobs:
           if ("${{ github.ref }}".StartsWith("refs/tags/v")) { .\installer\build.ps1 } else { .\installer\build.ps1 -Nhanh }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: GuzzSetup
           path: installer/out/GuzzSetup-*.exe
@@ -96,11 +96,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: GuzzSetup
           path: out
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: out/GuzzSetup-*.exe
           generate_release_notes: true

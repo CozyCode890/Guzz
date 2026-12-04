@@ -29,6 +29,7 @@ Mọi thư viện nằm **trong thư mục app** (`runtime\`), không dùng Pyth
 ```
 runtime\python\      Python 3.12 standalone + thư viện app (≈450 MB)
 runtime\ffmpeg\      ffmpeg.exe
+runtime\diarization\ onnxruntime (DirectML) + model ONNX cho nhận diện người nói native (≈70 MB)
 runtime\nguoi_noi\   (tuỳ chọn) Python standalone + torch + pyannote.audio (vài GB)
 ```
 
@@ -94,23 +95,23 @@ môi trường `GEMINI_API_KEY` \/ `GOOGLE_API_KEY`\, rồi key đã lưu của 
 
 Bật ở trang Chuyển đổi hoặc tab **Nhận diện người nói** (tab này chứa toàn bộ tuỳ chỉnh).
 
-|  | pyannote + prompt | Gemini tự tách | Kết hợp |
+|  | Trên máy + prompt | Gemini tự tách | Kết hợp |
 | --- | --- | --- | --- |
-| Ai tách người nói | pyannote trên máy | gemini-3.5-transcribe | pyannote trên máy |
+| Ai tách người nói | bộ máy trên máy (native hoặc pyannote) | gemini-3.5-transcribe | bộ máy trên máy |
 | Gửi cho Google | **2 tệp**: âm thanh + bản đồ người nói (.txt), kèm prompt | âm thanh | âm thanh |
 | Model (trang Google AI Studio) | **chỉ model đa năng** | **chỉ *-transcribe** | **chỉ *-transcribe** (mốc từng từ) |
 | Ghép tên | Google ghi tên theo bản đồ | Google gắn nhãn, app đặt tên | app ghép trên máy (thuật toán LecturerCleaner) |
 | Tên thống nhất cả buổi | có | **chỉ trong từng đoạn** | có |
 | Từ vựng chuyên ngành | có | không (Google từ chối) | không |
 | Chế độ smart | tuỳ model | không, bắt buộc verbatim | không, bắt buộc verbatim |
-| Cần torch | có | không | có |
+| Cần cài thêm | không (native có sẵn); torch nếu chọn pyannote | không | như cách 1 |
 
 Vì sao có 3 cách\: model `*-transcribe` **không nhận prompt hay tệp kèm**\, nên muốn gửi bản đồ
 người nói cho Google thì phải dùng model đa năng \(cách 1\)\. Google cũng có sẵn tách người nói trong
 `gemini-3.5-transcribe` \(cách 2\)\, nhưng theo tài liệu của Google\: từ 3 người trở lên còn là thử
 nghiệm\, không đi cùng smart \/ từ vựng\, và nhãn `spk_1`\, `spk_2` chỉ đúng trong một yêu cầu\. App gọi
 người nói lâu nhất mỗi đoạn là giảng viên\, người khác đánh số lại mỗi đoạn\. Cách 3 lấy mốc thời gian
-từng từ của Google ghép với lượt nói của pyannote\, giống LecturerCleaner ghép với Buzz\.
+từng từ của Google ghép với lượt nói của bộ máy trên máy\, giống LecturerCleaner ghép với Buzz\.
 **Nên thử cả ba trên cùng một buổi học rồi giữ cách cho kết quả tốt nhất.**
 
 ### Model quyết định cách nào dùng được
@@ -120,14 +121,22 @@ App chỉ còn **một** model chính \(trang Google AI Studio\, hoặc ô Model
 
 | Model chính | Dùng được | Bị khoá |
 | --- | --- | --- |
-| `*-transcribe` (gemini-3.5-transcribe) | Gemini tự tách, Kết hợp | pyannote + prompt (model không nhận prompt / tệp kèm) |
-| model đa năng (gemini-3.8-flash, 3.5-flash, 3.5-flash-lite…) | pyannote + prompt | Gemini tự tách, Kết hợp (tách giọng trên Google cần *-transcribe) |
+| `*-transcribe` (gemini-3.5-transcribe) | Gemini tự tách, Kết hợp | Trên máy + prompt (model không nhận prompt / tệp kèm) |
+| model đa năng (gemini-3.8-flash, 3.5-flash, 3.5-flash-lite…) | Trên máy + prompt | Gemini tự tách, Kết hợp (tách giọng trên Google cần *-transcribe) |
 
 Mục bị khoá có dấu `🔒` và không bấm được\. Đổi model mà cách đang chọn không còn hợp thì app tự chuyển\:
-pyannote \+ prompt ↔ Kết hợp \(cả hai đều dùng pyannote trên máy\)\, Gemini tự tách → pyannote \+ prompt\, kèm
+Trên máy \+ prompt ↔ Kết hợp \(cả hai đều tách giọng trên máy\)\, Gemini tự tách → Trên máy \+ prompt\, kèm
 thông báo\. `config.txt` sửa tay mà không hợp thì bấm Bắt đầu sẽ báo lỗi ngay\, trước khi xử lý âm thanh\.
 
-### Cài runtime pyannote (cách 1 và 3, chỉ một lần)
+### Bộ máy nhận diện trên máy (cách 1 và 3)
+
+Mặc định là **native**: chạy ngay trong app bằng ONNX \(model segmentation-3.0 và CAM\+\+\, khoảng 70 MB
+trong `runtime\diarization`\)\, dùng GPU qua DirectML nếu có\, **không cần torch hay token**\. `install.ps1`
+cài sẵn\; thiếu tệp thì bấm **Cài đặt runtime** ở tab Nhận diện người nói \(chạy `install.ps1 -NativeOnly`\)\.
+Ô **Ngưỡng gộp giọng** \(mặc định 0\.72\): thấp hơn thì tách ra nhiều người hơn\, cao hơn thì gộp lại\.
+
+Muốn dùng **pyannote** \(engine cũ\, cần torch vài GB và token Hugging Face\)\: chọn ở ô Bộ máy nhận diện\,
+rồi làm một lần\:
 
 1. Tab Nhận diện người nói → **Cài đặt runtime** (hoặc `install.ps1 -DiarizationOnly`).
 2. Đăng nhập huggingface.co, bấm **Đồng ý điều khoản model** (pyannote/speaker-diarization-community-1).
@@ -170,7 +179,7 @@ app đếm và **khoá model trước** khi bị 429\.
 
 **Model dự phòng** \(trang Google AI Studio → thẻ **Tự đổi model**\, hay `[FALLBACK]` trong config\)\: danh sách
 theo thứ tự ưu tiên\. App tự bỏ model trùng model chính và model không hợp cách nhận diện đang bật \(bật
-pyannote \+ prompt thì chỉ lấy model đa năng…\)\, dòng gợi ý ngay dưới ô cho biết thứ tự thật sẽ thử\. Tắt
+Trên máy \+ prompt thì chỉ lấy model đa năng…\)\, dòng gợi ý ngay dưới ô cho biết thứ tự thật sẽ thử\. Tắt
 **Quay lại model chính** nếu muốn cả tệp giữ một model sau khi đã đổi\. Đầu tệp \(bật \"phần đầu\"\) và nhật ký ghi
 rõ mỗi model chép bao nhiêu đoạn\.
 

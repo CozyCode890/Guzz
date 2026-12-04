@@ -119,8 +119,8 @@ _TABLE = {
     "conv_no_key": ("Chưa thiết lập API key của Google AI Studio.", "Google AI Studio API key is missing."),
     "conv_go_google": ("Cài đặt API key", "Enter API key"),
     "conv_no_runtime": (
-        "Phương pháp phân biệt người nói đã chọn yêu cầu môi trường pyannote (chưa được cài đặt).",
-        "The selected speaker recognition method requires the pyannote runtime, which is not installed.",
+        "Cách phân biệt người nói đã chọn cần bộ máy nhận diện trên máy, nhưng bộ máy này chưa sẵn sàng.",
+        "The selected speaker recognition method needs the on-device diarization engine, which is not ready.",
     ),
     "conv_go_speakers": ("Mở trang Phân biệt người nói", "Open Speaker recognition page"),
     "conv_menu_open_result": ("Mở bản chép lời", "Open transcript"),
@@ -305,15 +305,15 @@ _TABLE = {
     "google_fallback_proactive": ("Khóa model khi đã gửi đủ số yêu cầu/ngày (không đợi Google báo 429)",
                                   "Lock a model once its daily request limit is reached (do not wait for a 429)"),
     "rb_transcribe": (
-        "Model *-transcribe: phân biệt người nói dùng được cách Gemini tự động nhận diện hoặc Kết hợp. Cách pyannote "
-        "+ Prompt bị khóa (model này không nhận prompt hay tệp kèm).",
-        "*-transcribe model: speaker recognition can use Gemini native diarization or Hybrid. pyannote + Prompt is "
+        "Model *-transcribe: phân biệt người nói dùng được cách Gemini tự động nhận diện hoặc Kết hợp. Cách Nhận diện "
+        "trên máy + Prompt bị khóa (model này không nhận prompt hay tệp kèm).",
+        "*-transcribe model: speaker recognition can use Gemini native diarization or Hybrid. On-device + Prompt is "
         "locked (this model accepts no prompt or attachments).",
     ),
     "rb_general": (
-        "Model đa năng: phân biệt người nói chỉ dùng được cách pyannote + Prompt. Cách Gemini tự động nhận diện và "
+        "Model đa năng: phân biệt người nói chỉ dùng được cách Nhận diện trên máy + Prompt. Cách Gemini tự động nhận diện và "
         "Kết hợp bị khóa (tách giọng trên Google cần model *-transcribe).",
-        "General model: speaker recognition can only use pyannote + Prompt. Gemini native diarization and Hybrid are "
+        "General model: speaker recognition can only use On-device + Prompt. Gemini native diarization and Hybrid are "
         "locked (cloud speaker separation needs a *-transcribe model).",
     ),
     "rb_auto_switched": (
@@ -355,9 +355,9 @@ _TABLE = {
     "nn_enable": ("Đánh dấu người nói trong bản chép lời", "Identify speakers in transcript"),
     "nn_enable_hint": ("Cũng bật/tắt được ngay ở trang Chuyển đổi.",
                        "You can also toggle this on the Transcribe page."),
-    "nn_mode_pyannote": ("pyannote + Prompt tùy biến", "pyannote + Prompt"),
+    "nn_mode_pyannote": ("Nhận diện trên máy + Prompt", "On-device + Prompt"),
     "nn_mode_gemini": ("Gemini tự động nhận diện", "Gemini native diarization"),
-    "nn_mode_hybrid": ("Kết hợp (pyannote + Gemini)", "Hybrid (pyannote + Gemini)"),
+    "nn_mode_hybrid": ("Kết hợp (trên máy + Gemini)", "Hybrid (on-device + Gemini)"),
     "nn_mode_pyannote_desc": (
         "Bộ máy nhận diện (native hoặc pyannote) phân tích giọng nói ngay trên máy để lập sơ đồ người nói thống nhất "
         "cho cả buổi ghi âm. Mỗi đoạn được gửi cho model đa năng (ví dụ gemini-3.8-flash) kèm sơ đồ người nói, để bản "
@@ -553,7 +553,7 @@ _TABLE = {
         "*-transcribe models with diarization or word timestamps: forced verbatim, custom vocabulary ignored, at most "
         "30 minutes per chunk.",
     ),
-    "nn_prompt_section": ("Prompt cho cách pyannote", "Prompt for the pyannote method"),
+    "nn_prompt_section": ("Prompt cho cách Nhận diện trên máy", "Prompt for the On-device method"),
     "nn_prompt_hint": (
         "{speakers} sẽ được thay bằng tên những người nói trong đoạn. Khi bật mốc thời gian, app tự thêm hướng dẫn "
         "ghi mốc vào cuối prompt.",
@@ -726,8 +726,8 @@ _TABLE = {
     "set_chunk_markers_hint": ("Giúp dễ dàng đối chiếu lại với âm thanh của từng đoạn khi cần kiểm tra lại câu chữ.",
                                "Helps locate the matching audio chunk when reviewing transcript accuracy."),
     "set_save_map": ("Lưu kèm bản đồ người nói (.nguoi_noi.txt)", "Also save the speaker map (.nguoi_noi.txt)"),
-    "set_save_map_hint": ("Chỉ áp dụng với cách pyannote và Kết hợp.",
-                          "Only applies to the pyannote and Hybrid methods."),
+    "set_save_map_hint": ("Chỉ áp dụng với cách Nhận diện trên máy và Kết hợp.",
+                          "Only applies to the On-device and Hybrid methods."),
     "set_save_clean": ("Lưu kèm âm thanh đã lọc (.sach.flac)", "Also save the cleaned audio (.sach.flac)"),
     "set_save_clean_hint": ("Đã cắt bớt khoảng lặng nên ngắn hơn tệp gốc.",
                             "Silence is trimmed, so it is shorter than the original."),

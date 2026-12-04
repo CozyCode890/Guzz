@@ -811,11 +811,12 @@ def constraint_error(cfg: Config) -> str | None:
     if model_matches_method(cfg.model, method):
         return None
     if method == METHOD_PYANNOTE:
-        return (f"Cach nhan dien 'pyannote + prompt' can model da nang (nhan duoc prompt), nhung model dang chon "
-                f"'{cfg.model}' la *-transcribe. Doi model (vd gemini-3.5-flash) hoac chon cach Ket hop / "
+        return (f"Cach nhan dien 'tren may + prompt' (method = pyannote) can model da nang (nhan duoc prompt), "
+                f"nhung model dang chon '{cfg.model}' la *-transcribe. Doi model (vd gemini-3.5-flash) hoac chon cach Ket hop / "
                 "Gemini tu tach.")
     return (f"Cach nhan dien '{method}' tach giong tren Google nen can model *-transcribe, nhung model dang chon "
-            f"'{cfg.model}' khong phai. Doi model sang gemini-3.5-transcribe hoac chon cach pyannote + prompt.")
+            f"'{cfg.model}' khong phai. Doi model sang gemini-3.5-transcribe hoac chon cach nhan dien tren may "
+            "+ prompt (method = pyannote).")
 
 
 def temp_root(cfg: Config) -> str:
