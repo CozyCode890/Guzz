@@ -95,7 +95,7 @@ class TestAudioHash(unittest.TestCase):
     def test_renamed_values_keep_the_same_hash(self):
         """Doi ten gia tri (ket_hop -> hybrid, da_lam_sach -> clean...) khong duoc lam mat cache:
         file dang lam do cua ban cu phai chay tiep, khong gui lai cac doan da chep loi."""
-        cfg = config.Config(diarization_source=config.SOURCE_CLEAN)
+        cfg = config.Config(diarization_source=config.SOURCE_CLEAN, diarization_engine=config.ENGINE_PYANNOTE)
         audio_key = transcribe.audio_hash(cfg, self.wav)
         self.assertEqual(transcribe.speaker_hash(cfg, audio_key),
                          transcribe._hash(audio_key, "da_lam_sach", cfg.diarization_model,
@@ -105,6 +105,16 @@ class TestAudioHash(unittest.TestCase):
         self.assertEqual(config.hash_value(config.DELIVERY_TEXT), "van_ban")
         self.assertEqual(config.hash_value(config.SOURCE_ORIGINAL), "goc")
         self.assertEqual(config.hash_value(config.METHOD_PYANNOTE), "pyannote")
+
+    def test_native_engine_has_its_own_speaker_hash(self):
+        """Ban do nguoi noi cua engine native khong dung lai cache cua pyannote, va doi theo nguong."""
+        pyannote = config.Config(diarization_engine=config.ENGINE_PYANNOTE)
+        native = config.Config(diarization_engine=config.ENGINE_NATIVE)
+        other = config.Config(diarization_engine=config.ENGINE_NATIVE,
+                              diarization_cluster_threshold=native.diarization_cluster_threshold + 0.1)
+        key = transcribe.audio_hash(native, self.wav)
+        hashes = {transcribe.speaker_hash(c, key) for c in (pyannote, native, other)}
+        self.assertEqual(len(hashes), 3)
 
     def test_clamp_on_changes_hash_with_threshold(self):
         cfg = config.Config()

@@ -17,7 +17,9 @@ from __future__ import annotations
 import os
 
 import numpy as np
+from numpy.typing import NDArray
 
+import native
 from audio_io import write_audio
 
 _BLOCK_MS = 50            # do phan giai khi do nang luong
@@ -45,8 +47,13 @@ def _moving_average(x: np.ndarray, window: int) -> np.ndarray:
     return (cumsum[tail] - cumsum[head]) / (tail - head)
 
 
-def find_split_points(y: np.ndarray, sr: int, chunk_minutes: float = 10.0,
-                      search_seconds: float = 20.0, min_last_chunk_seconds: float = 60.0) -> list[int]:
+def find_split_points(
+    y: NDArray[np.float32],
+    sr: int,
+    chunk_minutes: float = 10.0,
+    search_seconds: float = 20.0,
+    min_last_chunk_seconds: float = 60.0,
+) -> list[int]:
     """
     Tra ve danh sach chi so mau [0, c1, c2, ..., len(y)]; doan i la y[diem[i]:diem[i+1]].
     """
@@ -102,6 +109,11 @@ def write_chunks(y: np.ndarray, sr: int, points: list[int], folder: str,
             progress_callback(f"Da ghi {name} ({block_data[-1]['bat_dau_giay'] / 60:.1f} - "
                               f"{block_data[-1]['ket_thuc_giay'] / 60:.1f} phut)")
     return block_data
+
+
+# ---------------------------------------------------------------- ban Rust (guzz_native)
+# Thay bang ban Rust cung ten, cung chu ky neu nap duoc; GUZZ_NATIVE_DISABLE=1 chay ban Python.
+find_split_points = native.override("find_split_points", find_split_points)
 
 
 # ---------------------------------------------------------------- ten cu (truoc khi doi sang tieng Anh)

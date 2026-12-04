@@ -24,6 +24,7 @@ import wave
 
 import numpy as np
 
+import native
 from app_paths import LOCAL_FFMPEG
 
 OUTPUT_SAMPLE_WIDTH = 2          # luon ghi PCM 16-bit
@@ -64,7 +65,14 @@ def read_audio(path: str, sr: int = 16000, track: int | None = None) -> np.ndarr
     Giai ma mot file audio (hoac phan tieng cua mot file video) thanh mang float32
     mono [-1, 1] o tan so sr. rung = chi so rung tieng can lay khi file co nhieu
     rung (video nhieu thu tieng); None = de ffmpeg chon rung mac dinh.
+    Thu ban Rust (guzz_native) truoc; no tra None khi khong tu giai ma duoc thi
+    dung ffmpeg. GUZZ_NATIVE_DISABLE=1 bo qua ban Rust.
     """
+    mod = native.load()
+    if mod is not None:
+        samples = mod.read_audio(path, int(sr), None if track is None else int(track))
+        if samples is not None:
+            return samples
     cmd = [
         find_ffmpeg(), "-nostdin", "-hide_banner", "-loglevel", "error",
         "-i", path,

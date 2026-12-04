@@ -125,7 +125,7 @@ Name: "vi"; MessagesFile: "compiler:Default.isl"
 ; runtime\nguoi_noi (vai GB, cai sau tu trong app) va rac cua install.ps1.
 ; Giu lai __pycache__ cua site-packages (~52 MB) cho lan mo app dau tien do nhanh.
 Source: "{#NguonApp}\*"; DestDir: "{app}"; \
-    Excludes: "\data,\portable,\tests,\.git,\.gitignore,\.github,\.claude,\.agy,\.venv,\.worktrees,\installer,\.python-version,\REFACTOR_PLAN.md,\runtime\nguoi_noi,\runtime\_tai_ve,\runtime\python\Scripts,\__pycache__,\gui\__pycache__,\gui\pages\__pycache__,*.pyo"; \
+    Excludes: "\data,\portable,\tests,\.git,\.gitignore,\.github,\.claude,\.agy,\.venv,\.worktrees,\installer,\rust,\.fast,\bench_core.py,\Guzz_Rust.cmd,\.python-version,\REFACTOR_PLAN.md,\runtime\nguoi_noi,\runtime\_tai_ve,\runtime\python\Scripts,\__pycache__,\gui\__pycache__,\gui\pages\__pycache__,*.pyo"; \
     Flags: recursesubdirs createallsubdirs ignoreversion
 
 [InstallDelete]

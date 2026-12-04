@@ -18,6 +18,7 @@ Runtime cuc bo (install.ps1 tao ra), khong dung Python / ffmpeg cua he thong:
     runtime\\python\\      Python standalone (uv) + thu vien cua app (uv.lock)
     runtime\\nguoi_noi\\   Python standalone (uv) + torch + pyannote.audio (giu ten thu muc cu:
                           GoogleAITranscribe tim runtime nay cua Guzz de dung chung)
+    runtime\\diarization\\ onnxruntime.dll + models\\*.onnx cho engine tach nguoi noi native
     runtime\\ffmpeg\\      ffmpeg.exe
     runtime\\hf\\          (tuy chon) model Hugging Face dong goi san
 """
@@ -54,6 +55,10 @@ TEMPLATE_FILES = ("prompt.txt", "prompt_diarization.txt")
 
 RUNTIME_DIR = os.path.join(APP_DIR, "runtime")
 DIARIZATION_PYTHON = os.path.join(RUNTIME_DIR, "nguoi_noi", "python.exe")
+# Engine tach nguoi noi native (guzz_native): onnxruntime.dll + model ONNX.
+NATIVE_DIARIZATION_DIR = os.path.join(RUNTIME_DIR, "diarization")
+NATIVE_SEG_MODEL = os.path.join(NATIVE_DIARIZATION_DIR, "models", "segmentation-3.0.onnx")
+NATIVE_EMB_MODEL = os.path.join(NATIVE_DIARIZATION_DIR, "models", "campplus_zh_en_advanced.onnx")
 LOCAL_FFMPEG = os.path.join(RUNTIME_DIR, "ffmpeg", "ffmpeg.exe")
 BUNDLED_HF_DIR = os.path.join(RUNTIME_DIR, "hf")
 DIARIZATION_WORKER = os.path.join(APP_DIR, "diarization_worker.py")

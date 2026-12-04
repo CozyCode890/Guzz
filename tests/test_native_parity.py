@@ -1,0 +1,126 @@
+"""
+So ban Rust (guzz_native, nap qua native.py) voi ban Python goc cua cac ham DSP tren
+am thanh tong hop. Bo qua ca lop khi khong nap duoc guzz_native.
+"""
+
+import os
+import sys
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import native  # noqa: E402
+import audio_processing  # noqa: E402
+import chunker  # noqa: E402
+
+SR = 16000
+SEC = 40
+
+# Sai so (do thuc te tren tin hieu duoi day, roi dat):
+# - Mang float32 [-1, 1]: lech lon nhat do duoc 1.5e-8 (bandpass_filter, ~2 ULP float32 quanh
+#   0.12, do thu tu cong khac cua bo loc); suppress_transients, level_loudness,
+#   boost_and_normalize trung tung bit. 1e-7 = vai ULP float32, nho hon ~300 lan buoc
+#   luong tu 16-bit (3e-5) nen khong doi gi trong file ghi ra.
+ATOL_F32 = 1e-7
+# - reduce_noise tra float64: lech lon nhat do duoc 7.8e-16 (lam tron FFT/cong don).
+ATOL_F64 = 1e-12
+# - Vung ghim cua suppress_transients (giay, dB): lech lon nhat do duoc 8.9e-16.
+ATOL_REGIONS = 1e-9
+
+
+def synthetic_audio(seed: int = 1234) -> np.ndarray:
+    """40 s, 16 kHz: hai sin (220 Hz, 1.3 kHz) len xuong theo am tiet + nhieu trang, vai xung
+    manh (tieng dap ban), mot doan im lang so (0 tuyet doi) va mot doan chi con nhieu rat nho."""
+    rng = np.random.default_rng(seed)
+    n = SEC * SR
+    t = np.arange(n) / SR
+    voice = 0.2 * np.sin(2 * np.pi * 220 * t) + 0.08 * np.sin(2 * np.pi * 1300 * t)
+    envelope = 0.6 + 0.4 * np.sin(2 * np.pi * 2.0 * t) ** 2           # nhip am tiet
+    envelope *= np.where(t < 20, 1.0, 0.35)                               # nua sau: giang vien di xa
+    y = voice * envelope + 0.005 * rng.standard_normal(n)
+    for at in (3.1, 9.7, 16.4, 27.2, 33.8):                               # xung manh ~30 ms
+        a = int(at * SR)
+        b = a + int(0.03 * SR)
+        y[a:b] += 0.9 * np.exp(-np.arange(b - a) / (0.006 * SR)) * rng.choice([-1, 1], b - a)
+    y[int(11 * SR):int(13.5 * SR)] = 0.0                                  # im lang so
+    y[int(22 * SR):int(24 * SR)] = 0.0003 * rng.standard_normal(2 * SR)   # lang co nhieu
+    return np.clip(y, -1.0, 1.0).astype(np.float32)
+
+
+@unittest.skipUnless(native.load() is not None, "khong nap duoc guzz_native")
+class NativeParity(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.y = synthetic_audio()
+
+    def py(self, name):
+        fn = native.python_versions[name]
+        self.assertIsNot(fn, getattr(native.load(), name), f"{name}: khong lay duoc ban Python goc")
+        return fn
+
+    def rs(self, module, name):
+        fn = getattr(module, name)
+        self.assertIs(fn, getattr(native.load(), name), f"{module.__name__}.{name} chua dung ban Rust")
+        return fn
+
+    def run_both(self, module, name, *args, **kwargs):
+        """Chay ca hai ban tren ban sao rieng, kiem tra khong ban nao sua mang dau vao."""
+        y_py, y_rs = self.y.copy(), self.y.copy()
+        out_py = self.py(name)(y_py, *args, **kwargs)
+        out_rs = self.rs(module, name)(y_rs, *args, **kwargs)
+        np.testing.assert_array_equal(y_py, self.y)
+        np.testing.assert_array_equal(y_rs, self.y)
+        return out_py, out_rs
+
+    def test_bandpass_filter(self):
+        a, b = self.run_both(audio_processing, "bandpass_filter", SR, low=80, high=8000)
+        self.assertEqual(b.dtype, a.dtype)
+        np.testing.assert_allclose(b, a, rtol=0, atol=ATOL_F32)
+
+    def test_suppress_transients(self):
+        (a, regions_a), (b, regions_b) = self.run_both(audio_processing, "suppress_transients", SR,
+                                                       threshold_db=10.0)
+        self.assertTrue(regions_a, "tin hieu tong hop phai co tieng dong bi ghim")
+        np.testing.assert_allclose(b, a, rtol=0, atol=ATOL_F32)
+        self.assertEqual(len(regions_b), len(regions_a))
+        np.testing.assert_allclose(np.array(regions_b), np.array(regions_a), rtol=0, atol=ATOL_REGIONS)
+
+    def test_reduce_noise(self):
+        a, b = self.run_both(audio_processing, "reduce_noise", SR, noise_sample_sec=2.0,
+                             prop_decrease=0.85)
+        np.testing.assert_allclose(b, a, rtol=0, atol=ATOL_F64)
+
+    def test_level_loudness(self):
+        a, b = self.run_both(audio_processing, "level_loudness", SR, window_sec=3.0)
+        np.testing.assert_allclose(b, a, rtol=0, atol=ATOL_F32)
+
+    def test_boost_and_normalize(self):
+        a, b = self.run_both(audio_processing, "boost_and_normalize", target_dBFS=-16.0)
+        np.testing.assert_allclose(b, a, rtol=0, atol=ATOL_F32)
+
+    def test_trim_silence(self):
+        (a, kept_a), (b, kept_b) = self.run_both(audio_processing, "trim_silence", SR,
+                                                 silence_thresh_offset=16.0, min_silence_len=700,
+                                                 keep_silence=300)
+        self.assertLess(len(a), len(self.y), "tin hieu tong hop phai co doan lang bi cat")
+        np.testing.assert_array_equal(b, a)
+        self.assertEqual([list(map(int, k)) for k in kept_b], [list(map(int, k)) for k in kept_a])
+        orig = len(self.y) / SR
+        map_a = audio_processing.TimeMap([(s / SR, e / SR) for s, e in kept_a], orig)
+        map_b = audio_processing.TimeMap([(s / SR, e / SR) for s, e in kept_b], orig)
+        self.assertEqual(map_b.segments, map_a.segments)
+        self.assertEqual(map_b.clean_duration, map_a.clean_duration)
+
+    def test_find_split_points(self):
+        args = dict(chunk_minutes=0.2, search_seconds=3.0, min_last_chunk_seconds=2.0)
+        a, b = self.run_both(chunker, "find_split_points", SR, **args)
+        self.assertGreater(len(a), 3, "phai cat ra nhieu doan")
+        self.assertEqual(list(map(int, b)), list(map(int, a)))
+        self.assertIs(chunker.tim_diem_cat, chunker.find_split_points)
+
+
+if __name__ == "__main__":
+    unittest.main()

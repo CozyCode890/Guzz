@@ -10,6 +10,11 @@ Khac LecturerCleaner (subprocess.run, doc stderr sau khi xong):
     truyen qua bien moi truong HF_TOKEN, khong can chay "hf auth login";
   - model tai ve HF_HOME cua app (runtime\\hf hoac <du lieu>\\hf), khong nam lan
     trong ~\\.cache cua may, de sau nay dong goi kem ban cai dat.
+
+Engine "native" (mac dinh, [SPEAKERS] engine = native): module Rust guzz_native chay
+ONNX ngay trong tien trinh app (onnxruntime.dll + model trong runtime\\diarization),
+khong can torch, token hay subprocess. Ket qua cung dang JSON voi worker pyannote.
+guzz_native chi duoc import khi can, de app van chay khi thieu file .pyd.
 """
 
 from __future__ import annotations
@@ -22,7 +27,8 @@ import subprocess
 import threading
 import time
 
-from app_paths import DIARIZATION_WORKER
+from app_paths import DIARIZATION_WORKER, NATIVE_DIARIZATION_DIR, NATIVE_EMB_MODEL, NATIVE_SEG_MODEL
+from config import ENGINE_NATIVE
 from google_ai import Stopped
 
 log = logging.getLogger("Guzz")
@@ -30,6 +36,10 @@ log = logging.getLogger("Guzz")
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 PREFIX = "GUZZ|"
 ENV_ERROR_CODE = 2
+NATIVE_ENV_ERROR_PREFIX = "ENV_ERROR|"     # RuntimeError cua guzz_native khi moi truong chua san sang
+NATIVE_ORT_DLL = "onnxruntime.dll"
+# Thiet bi trong config.txt -> ten thiet bi guzz_native hieu.
+_NATIVE_DEVICES = {"auto": "auto", "cuda": "gpu", "gpu": "gpu", "cpu": "cpu"}
 
 # Trong so thoi gian cua tung buoc pyannote, de ve mot thanh tien do lien mach.
 _STEP_BOUNDS = {
@@ -139,7 +149,50 @@ def worker_command(cfg, wav: str | None, json_out: str | None, check_only: bool 
     return cmd
 
 
+def is_native(cfg) -> bool:
+    """Engine native (guzz_native) hay pyannote (worker trong runtime\\nguoi_noi)."""
+    return getattr(cfg, "diarization_engine", ENGINE_NATIVE) == ENGINE_NATIVE
+
+
+def _import_native():
+    """Import guzz_native luc can (thieu .pyd hay DLL thi nem loi o day, khong phai luc mo app)."""
+    import guzz_native
+    return guzz_native
+
+
+def _native_device(cfg) -> str:
+    return _NATIVE_DEVICES.get((cfg.diarization_device or "auto").strip().lower(), "auto")
+
+
+def _native_files() -> list[str]:
+    return [os.path.join(NATIVE_DIARIZATION_DIR, NATIVE_ORT_DLL), NATIVE_SEG_MODEL, NATIVE_EMB_MODEL]
+
+
+def _native_message(e: Exception) -> tuple[str, bool]:
+    """(thong bao, co phai loi moi truong) tu loi cua guzz_native."""
+    message = str(e)
+    if message.startswith(NATIVE_ENV_ERROR_PREFIX):
+        return message[len(NATIVE_ENV_ERROR_PREFIX):], True
+    return message or type(e).__name__, False
+
+
+def _native_missing_error() -> str | None:
+    try:
+        _import_native()
+    except Exception as e:  # ImportError, hoac OSError khi Windows khong nap duoc DLL
+        return (f"Khong nap duoc module tach nguoi noi native (guzz_native): {e}. "
+                "Cai lai app, hoac dat [SPEAKERS] engine = pyannote de dung runtime pyannote.")
+    missing = [p for p in _native_files() if not os.path.isfile(p)]
+    if missing:
+        return ("Thieu tep cua engine tach nguoi noi native: " + ", ".join(missing) + ". "
+                f"Cai lai runtime tach nguoi noi ({NATIVE_DIARIZATION_DIR}), "
+                "hoac dat [SPEAKERS] engine = pyannote de dung runtime pyannote.")
+    return None
+
+
 def missing_python_error(cfg) -> str | None:
+    if is_native(cfg):
+        return _native_missing_error()
     python = cfg.diarization_python_path()
     if os.path.isfile(python):
         return None
@@ -149,7 +202,10 @@ def missing_python_error(cfg) -> str | None:
 
 
 def is_model_downloaded(cfg) -> bool:
-    """Model pyannote da nam trong HF_HOME chua (khong chac day du, chi de hien trang thai)."""
+    """Model pyannote da nam trong HF_HOME chua (khong chac day du, chi de hien trang thai).
+    Engine native: du hai model ONNX trong runtime\\diarization\\models."""
+    if is_native(cfg):
+        return os.path.isfile(NATIVE_SEG_MODEL) and os.path.isfile(NATIVE_EMB_MODEL)
     name = "models--" + cfg.diarization_model.replace("/", "--")
     return os.path.isdir(os.path.join(cfg.hf_model_dir(), "hub", name, "snapshots"))
 
@@ -226,11 +282,47 @@ def _run(cmd: list[str], env: dict, timeout: float, should_stop=None, on_line=No
     return proc.returncode, "".join(stdout_lines), message
 
 
+def _run_native(cfg, wav: str, json_out: str, should_stop=None, on_progress=None) -> None:
+    """Tach nguoi noi bang guzz_native ngay trong tien trinh, ghi json_out (UTF-8)."""
+    native = _import_native()
+    num = cfg.diarization_num_speakers
+    min_speakers, max_speakers = (0, 0) if num > 0 else (cfg.diarization_min_speakers, cfg.diarization_max_speakers)
+    log.debug("guzz_native.diarize_file(%s, thiet bi %s, nguong %g, so nguoi %d, %d-%d)", wav,
+              _native_device(cfg), cfg.diarization_cluster_threshold, num, min_speakers, max_speakers)
+    try:
+        result = native.diarize_file(
+            wav, NATIVE_DIARIZATION_DIR, NATIVE_SEG_MODEL, NATIVE_EMB_MODEL,
+            device=_native_device(cfg), threshold=float(cfg.diarization_cluster_threshold),
+            num_speakers=num, min_speakers=min_speakers, max_speakers=max_speakers,
+            should_stop=should_stop, on_progress=on_progress)
+    except InterruptedError:
+        raise Stopped() from None
+    except (Stopped, DiarizationError):
+        raise
+    except Exception as e:
+        message, env_error = _native_message(e)
+        raise DiarizationError(f"Nhan dien nguoi noi that bai: {message}", env_error=env_error) from None
+    try:
+        json.loads(result)
+    except (TypeError, ValueError) as e:
+        raise DiarizationError(f"guzz_native tra ve ket qua khong phai JSON: {e}") from None
+    # Ghi qua tep tam: tep do dang thi lan sau khong bi coi la ket qua da co.
+    tmp = json_out + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(result)
+    os.replace(tmp, json_out)
+
+
 def run_diarization(cfg, wav: str, json_out: str, should_stop=None, on_progress=None) -> None:
-    """Chay pyannote tren wav, ghi json_out. Nem DiarizationError / Stopped."""
+    """Tach nguoi noi tren wav (engine native hoac pyannote), ghi json_out. Nem DiarizationError / Stopped."""
     err = missing_python_error(cfg)
     if err:
         raise DiarizationError(err, env_error=True)
+    if is_native(cfg):
+        started_at = time.monotonic()
+        _run_native(cfg, wav, json_out, should_stop, on_progress)
+        log.info("Nhan dien nguoi noi (native) xong sau %.0f giay.", time.monotonic() - started_at)
+        return
     if not cfg.diarization_offline and not token_source()[0] and not is_model_downloaded(cfg):
         raise DiarizationError("Chua co token Hugging Face de tai model pyannote. Nhap token o trang "
                                "Nguoi noi.", env_error=True)
@@ -253,6 +345,8 @@ def check_environment(cfg, timeout: float = 900, on_line=None) -> tuple[bool, di
     err = missing_python_error(cfg)
     if err:
         return False, {}, [err]
+    if is_native(cfg):
+        return _check_native(cfg, on_line)
     try:
         code, stdout, message = _run(worker_command(cfg, None, None, check_only=True),
                                      worker_env(cfg), timeout, on_line=on_line)
@@ -265,6 +359,23 @@ def check_environment(cfg, timeout: float = 900, on_line=None) -> tuple[bool, di
         except ValueError:
             continue
     return code == 0 and bool(info.get("ok")), info, message
+
+
+def _check_native(cfg, on_line=None) -> tuple[bool, dict, list[str]]:
+    """Nap onnxruntime.dll + hai model ONNX va chay thu. Khong can mang."""
+    try:
+        native = _import_native()
+        raw = native.check_diarization_env(NATIVE_DIARIZATION_DIR, NATIVE_SEG_MODEL, NATIVE_EMB_MODEL,
+                                           device=_native_device(cfg))
+        info = json.loads(raw)
+    except Exception as e:
+        message = _native_message(e)[0]
+        if on_line:
+            on_line(message)
+        return False, {}, [message]
+    if not isinstance(info, dict):
+        return False, {}, [f"guzz_native tra ve ket qua kiem tra khong hop le: {raw}"]
+    return bool(info.get("ok")), info, []
 
 
 # ---------------------------------------------------------------- ten cu (truoc khi doi sang tieng Anh)

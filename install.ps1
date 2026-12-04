@@ -6,7 +6,9 @@
 #      runtime\python\      Python standalone (uv tai ve) + thu vien cua app, dung phien ban
 #                           ghim trong uv.lock (khai bao o pyproject.toml)
 #      runtime\ffmpeg\      ffmpeg.exe
-#      runtime\nguoi_noi\   (tuy chon) Python standalone + torch + pyannote.audio
+#      runtime\diarization\ onnxruntime (DirectML) + model ONNX cho tach nguoi noi native
+#                           (engine mac dinh, chay trong guzz_native.pyd, ~70 MB)
+#      runtime\nguoi_noi\   (tuy chon, engine pyannote) Python standalone + torch + pyannote.audio
 #                           (giu ten thu muc cu de GoogleAITranscribe dung chung duoc)
 #
 #  Viet cho Windows PowerShell 5.1 (co san tren Windows 10), chay duoc ca PowerShell 7.
@@ -51,6 +53,7 @@ $Runtime = Join-Path $AppDir "runtime"
 $PyApp = Join-Path $Runtime "python"
 $PyDiarization = Join-Path $Runtime "nguoi_noi"
 $FfmpegDir = Join-Path $Runtime "ffmpeg"
+$NativeDiarizationDir = Join-Path $Runtime "diarization"
 $DownloadDir = Join-Path $Runtime "_tai_ve"
 $Icon = Join-Path $AppDir "gui\assets\icon.ico"
 $MainPy = Join-Path $AppDir "gui\main.py"
@@ -204,6 +207,92 @@ function Install-Ffmpeg {
 }
 
 # ---------------------------------------------------------------------------
+#  Runtime tach nguoi noi native (guzz_native.pyd chay ONNX): onnxruntime ban DirectML (moi GPU
+#  Windows, khong can CUDA) + model segmentation-3.0 va CAM++. Tai khoang 230 MB, giu lai ~70 MB.
+#  Moi tep deu kiem SHA-256: tai hong hay bi thay thi dung.
+# ---------------------------------------------------------------------------
+$OrtVersion = "1.24.4"
+$DmlVersion = "1.15.4"
+$SherpaModels = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
+$NativeFiles = @(
+    @{ Target = "onnxruntime.dll"; Sha = "e7eedec6a6f26dc39dc948276a75ef6d2bee3fff944d874ceed0bbd3b97bff40"
+       Zip = "ort"; Entry = "runtimes/win-x64/native/onnxruntime.dll" },
+    @{ Target = "onnxruntime_providers_shared.dll"; Sha = "265c8daf29637cb259cac8be9f08f2cd45f3883f0f0e4949cbfddd5b4cbec3b6"
+       Zip = "ort"; Entry = "runtimes/win-x64/native/onnxruntime_providers_shared.dll" },
+    @{ Target = "DirectML.dll"; Sha = "9c9e6d822561c6c41b90e6994b3e8857cf1d66dbfb1e0c4c799c7c89b4e92da1"
+       Zip = "dml"; Entry = "bin/x64-win/DirectML.dll" },
+    @{ Target = "models\segmentation-3.0.onnx"; Sha = "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079"
+       Tar = "sherpa-onnx-pyannote-segmentation-3-0/model.onnx" },
+    @{ Target = "models\segmentation-3.0.LICENSE"; Sha = "14d7016ad68e7394d6e6b78d96cc2ae431c905287b89674cfdf021e79e62b8ba"
+       Tar = "sherpa-onnx-pyannote-segmentation-3-0/LICENSE" },
+    # Ban phat hanh cua sherpa-onnx tung bi thay tep cung ten: lay tu HuggingFace, ghim theo commit.
+    @{ Target = "models\campplus_zh_en_advanced.onnx"; Sha = "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"
+       Url = "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/a8055d6daef723a6a4ecf4de233708575bf4994f/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx" }
+)
+$NativeDownloads = @{
+    ort = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/$OrtVersion/microsoft.ml.onnxruntime.directml.$OrtVersion.nupkg"
+    dml = "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/$DmlVersion/microsoft.ai.directml.$DmlVersion.nupkg"
+    tar = "$SherpaModels/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
+}
+
+function Test-Sha($path, $sha) {
+    return (Test-Path $path) -and ((Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLower() -eq $sha)
+}
+
+# Lay mot tep trong goi .nupkg (la file zip) ma khong giai nen ca goi (goi DirectML ~200 MB).
+function Copy-ZipEntry($zip, $entry, $target) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        $item = $archive.GetEntry($entry)
+        if (-not $item) { Stop-Install "Khong thay $entry trong $zip" }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($item, $target, $true)
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+function Install-NativeDiarization {
+    New-Item -ItemType Directory -Force -Path (Join-Path $NativeDiarizationDir "models") | Out-Null
+    foreach ($f in $NativeFiles) {
+        $target = Join-Path $NativeDiarizationDir $f.Target
+        if (Test-Sha $target $f.Sha) { continue }
+        if ($f.Zip) {
+            $zip = Join-Path $DownloadDir "$($f.Zip).nupkg"
+            Get-RemoteFile $NativeDownloads[$f.Zip] $zip
+            Copy-ZipEntry $zip $f.Entry $target
+        } elseif ($f.Tar) {
+            $tar = Join-Path $DownloadDir "segmentation.tar.bz2"
+            Get-RemoteFile $NativeDownloads.tar $tar
+            $out = Join-Path $DownloadDir "segmentation"
+            New-Item -ItemType Directory -Force -Path $out | Out-Null
+            # tar.exe co san tu Windows 10 1803.
+            Invoke-Exe "tar.exe" @("-xjf", $tar, "-C", $out, $f.Tar)
+            Copy-Item -Force (Join-Path $out $f.Tar) $target
+        } else {
+            Get-RemoteFile $f.Url $target
+        }
+        if (-not (Test-Sha $target $f.Sha)) {
+            Remove-Item -Force $target -ErrorAction SilentlyContinue
+            Stop-Install "Tep $($f.Target) tai ve sai ma SHA-256, da xoa. Chay lai install.ps1."
+        }
+        Write-Info "  $($f.Target)"
+    }
+    Write-Info "Runtime tach nguoi noi native: $NativeDiarizationDir" "Green"
+}
+
+# guzz_native.pyd (Rust): ban cai dat mang san. Ban chay tu ma nguon thi build bang cargo neu co.
+function Install-NativeModule {
+    $pyd = Join-Path $AppDir "guzz_native.pyd"
+    if (Test-Path $pyd) { Write-Info "guzz_native.pyd da co"; return }
+    if (-not (Get-Command cargo.exe -ErrorAction SilentlyContinue)) {
+        Write-Info "Chua co guzz_native.pyd va may khong co Rust (cargo): app chay ban Python cham hon va khong tach nguoi noi native duoc. Cai Rust (https://rustup.rs) roi chay rust\build.ps1." "Yellow"
+        return
+    }
+    Invoke-Exe "powershell.exe" @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $AppDir "rust\build.ps1"))
+}
+
+# ---------------------------------------------------------------------------
 #  Shortcut
 # ---------------------------------------------------------------------------
 function New-Shortcuts {
@@ -232,6 +321,8 @@ if (-not $DiarizationOnly) {
     $py = New-StandalonePython $PyApp -ReplaceEmbedded
     Install-AppPackages $py
     Install-Ffmpeg
+    Install-NativeModule
+    Install-NativeDiarization
     Invoke-Exe $py @("-c", "import numpy, scipy, noisereduce, PySide6.QtNetwork, PySide6.QtSvgWidgets, qfluentwidgets; print('App runtime OK, PySide6', PySide6.__version__)")
     if (-not $NoShortcut) { New-Shortcuts }
 }

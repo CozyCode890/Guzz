@@ -253,6 +253,16 @@ enabled = false
 #              verbatim va khong dung vocabulary.
 method = pyannote
 
+# Bo may lap ban do nguoi noi tren may (cho cach pyannote va hybrid):
+#   native   : chay ngay trong app (ONNX, runtime\diarization), khong can torch. Mac dinh.
+#   pyannote : pyannote.audio trong runtime rieng (runtime\nguoi_noi, can torch + token
+#              Hugging Face). Dung cac key python_path, pyannote_model, model_dir, offline.
+engine = native
+
+# Chi dung cho engine native: nguong gom cac giong giong nhau thanh mot nguoi.
+# Lon hon = de gop hon (it nguoi hon), nho hon = tach nhieu nguoi hon.
+cluster_threshold = 0.72
+
 # --- pyannote (cach pyannote va hybrid) ---
 
 # Python cua runtime nhan dien. auto = <thu muc app>\runtime\nguoi_noi\python.exe

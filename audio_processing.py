@@ -26,33 +26,40 @@ import sys
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
-from scipy.ndimage import maximum_filter1d, uniform_filter1d
-from scipy.signal import butter, sosfilt, sosfiltfilt
+from numpy.typing import NDArray
 
+import native
 from audio_io import read_audio, write_audio
 
 _MAX_AMPLITUDE = 32768.0        # bien do toi da cua mau 16-bit
 _FILTER_BLOCK = 1 << 20              # so mau moi khoi khi loc bandpass (~4MB float32)
 
 
-def bandpass_filter(y: np.ndarray, sr: int, low=80, high=8000, order=5) -> np.ndarray:
+def bandpass_filter(
+    y: NDArray[np.float32], sr: int, low: int = 80, high: int = 8000, order: int = 5
+) -> NDArray[np.float32]:
     """
     Giu lai dai tan giong nguoi, cat bot rumble thap va hiss cao.
-    Loc theo tung khoi va ghi de tai cho, tranh tao them mot ban float64 ca file.
+    Loc theo tung khoi tren ban sao de khong sua mang dau vao tai cho.
     """
+    from scipy.signal import butter, sosfilt
+
     nyq = 0.5 * sr
-    high = min(high, nyq - 1)
-    if low <= 0 or low >= high:
-        return y
-    sos = butter(order, [low / nyq, high / nyq], btype="band", output="sos")
+    high_f = min(float(high), nyq - 1.0)
+    if low <= 0 or low >= high_f:
+        return y.copy()
+    out = y.copy()
+    sos = butter(order, [low / nyq, high_f / nyq], btype="band", output="sos")
     zi = np.zeros((sos.shape[0], 2))
-    for i in range(0, len(y), _FILTER_BLOCK):
-        segments, zi = sosfilt(sos, y[i:i + _FILTER_BLOCK], zi=zi)
-        y[i:i + _FILTER_BLOCK] = segments
-    return y
+    for i in range(0, len(out), _FILTER_BLOCK):
+        segments, zi = sosfilt(sos, out[i:i + _FILTER_BLOCK], zi=zi)
+        out[i:i + _FILTER_BLOCK] = segments
+    return out
 
 
-def reduce_noise(y: np.ndarray, sr: int, noise_sample_sec=2.0, prop_decrease=0.85) -> np.ndarray:
+def reduce_noise(
+    y: NDArray[np.float32], sr: int, noise_sample_sec: float = 2.0, prop_decrease: float = 0.85
+) -> NDArray[np.float64]:
     """
     Giam tieng on nen bang spectral gating khong dung (non-stationary): san tieng
     on duoc uoc luong lai theo tung doan, hop voi giang duong vi on doi suot buoi.
@@ -60,28 +67,27 @@ def reduce_noise(y: np.ndarray, sr: int, noise_sample_sec=2.0, prop_decrease=0.8
     """
     import noisereduce as nr  # import muon: nang, va chi can khi bat khu on
 
-    return nr.reduce_noise(
-        y=y, sr=sr, stationary=False,
-        time_constant_s=max(0.2, float(noise_sample_sec)),
-        prop_decrease=prop_decrease,
+    return np.asarray(
+        nr.reduce_noise(
+            y=np.asarray(y, dtype=np.float64),
+            sr=sr,
+            stationary=False,
+            time_constant_s=max(0.2, float(noise_sample_sec)),
+            prop_decrease=prop_decrease,
+        ),
+        dtype=np.float64,
     )
 
 
 def _sum_squares(y: np.ndarray) -> float:
     """
-    Tong binh phuong ca mang, cong don theo khoi.
-
-    Khong viet np.square(y, dtype=np.float64): the la tao mot ban float64 CA FILE
-    (bai giang 1 gio 16kHz: +440 MB, hai gio: +880 MB) chi de cong lai thanh mot so.
-    np.dot cong ngay trong BLAS, khong cap phat gi, va nhanh hon 17 lan. Cong don
-    giua cac khoi bang float cua Python (float64) nen sai so chi gom trong tung khoi:
-    do tren 1 gio tieng noi that duoc 3e-06 tuong doi, tuc 1.3e-05 dB -- nguong im
-    lang tinh bang dB nguyen nen khong xe dich duoc gi.
+    Tong binh phuong ca mang, cong don theo khoi 8 MB bang float64 de tranh cap phat
+    ban float64 ca file nhung van giu do chinh xac tuyet doi.
     """
     total = 0.0
     for i in range(0, y.size, _FILTER_BLOCK):
         block = y[i:i + _FILTER_BLOCK]
-        total += float(np.dot(block, block))
+        total += float(np.sum(np.square(block, dtype=np.float64)))
     return total
 
 
@@ -102,7 +108,7 @@ def _sum_squares_between(y: np.ndarray, timestamp: np.ndarray) -> np.ndarray:
     return total
 
 
-def measure_dbfs(y: np.ndarray) -> float:
+def measure_dbfs(y: NDArray[np.float32]) -> float:
     """dBFS trung binh cua ca doan, cung cach tinh nhu pydub."""
     if y.size == 0:
         return float("-inf")
@@ -128,7 +134,9 @@ def _moving_average(x: np.ndarray, window: int) -> np.ndarray:
     return (cumsum[tail] - cumsum[head]) / (tail - head)
 
 
-def level_loudness(y: np.ndarray, sr: int, window_sec=3.0) -> np.ndarray:
+def level_loudness(
+    y: NDArray[np.float32], sr: int, window_sec: float = 3.0
+) -> NDArray[np.float32]:
     """
     Can bang am luong theo thoi gian khi giang vien di lai: do duong bao nang
     luong theo khoi 50ms, lam muot bang cua so window_sec giay, roi dua moi vung
@@ -163,11 +171,12 @@ def level_loudness(y: np.ndarray, sr: int, window_sec=3.0) -> np.ndarray:
     gain_db = _moving_average(gain_db, max(1, int(_GAIN_SMOOTH_SEC * 1000 / _LEVEL_BLOCK_MS)))
     gain = (10.0 ** (gain_db / 20.0)).astype(np.float32)
 
+    out = y.copy()
     block_centers = (indices * block + block / 2.0).astype(np.float64)
-    for i in range(0, len(y), _FILTER_BLOCK):
-        positions = np.arange(i, min(len(y), i + _FILTER_BLOCK), dtype=np.float64)
-        y[i:i + _FILTER_BLOCK] *= np.interp(positions, block_centers, gain).astype(np.float32)
-    return y
+    for i in range(0, len(out), _FILTER_BLOCK):
+        positions = np.arange(i, min(len(out), i + _FILTER_BLOCK), dtype=np.float64)
+        out[i:i + _FILTER_BLOCK] *= np.interp(positions, block_centers, gain).astype(np.float32)
+    return out
 
 
 _TRANSIENT_BLOCK_MS = 10           # do phan giai cua duong bao
@@ -190,11 +199,15 @@ def _low_band(y: np.ndarray, i: int, j: int, sos: np.ndarray) -> np.ndarray:
     sach duoc: loc mot chieu thi dai duoi lech pha, y - dai_duoi con ro ~40% tieng 150 Hz
     sang dai tren, va tru di cung chi bot duoc ~8 dB.
     """
+    from scipy.signal import sosfiltfilt
+
     a, b = max(0, i - _TRANSIENT_PAD), min(len(y), j + _TRANSIENT_PAD)
     return sosfiltfilt(sos, y[a:b])[i - a:j - a]
 
 
-def _rolling_percentile(x: np.ndarray, half_window: int, percentile: float) -> np.ndarray:
+def _rolling_percentile(
+    x: NDArray[np.float64], half_window: int, percentile: float
+) -> NDArray[np.float64]:
     """
     Phan vi truot co can giua cua x, bo qua NaN (cua so toan NaN -> NaN), noi suy tuyen
     tinh nhu np.percentile. Sap tung lo cua so (NaN tu xuong cuoi) thay vi goi
@@ -215,12 +228,16 @@ def _rolling_percentile(x: np.ndarray, half_window: int, percentile: float) -> n
     return result
 
 
-def _clamp_levels(power: np.ndarray, num_cells: int, threshold_db: float) -> np.ndarray:
+def _clamp_levels(
+    power: NDArray[np.float64], num_cells: int, threshold_db: float
+) -> NDArray[np.float64]:
     """
     So dB can ghim cho tung khoi 10 ms (nang = nang luong tung khoi) de khong khoi nao to
     hon muc thuong + threshold_db; da giu dinh va vuot muot. Khoi im lang so va khoi thap hon
     muc to cua ca file qua _TRANSIENT_BELOW_PEAK_DB khong tinh vao muc thuong.
     """
+    from scipy.ndimage import maximum_filter1d, uniform_filter1d
+
     cut = np.zeros(len(power))
     level = 10.0 * np.log10(_moving_average(power, 3) + 1e-12)            # muc 30 ms
     alive = level > _TRANSIENT_DIGITAL_SILENCE_DB
@@ -268,7 +285,9 @@ def _merge_regions(*passes) -> list[tuple[float, float, float, float]]:
     return [(m["a"], m["b"], sum(m["sau"].values()), m["luc"]) for m in merged]
 
 
-def suppress_transients(y: np.ndarray, sr: int, threshold_db=15.0) -> tuple[np.ndarray, list[tuple[float, ...]]]:
+def suppress_transients(
+    y: NDArray[np.float32], sr: int, threshold_db: float | None = 15.0
+) -> tuple[NDArray[np.float32], list[tuple[float, float, float, float]]]:
     """
     Ghim tieng dong dot ngot -- tieng ngay, dap ban, rot do, keo ghe, ai do noi sat mic --
     xuong "muc thuong + threshold_db". Muc thuong la phan vi 75 cua cac o 100 ms co tieng
@@ -285,9 +304,11 @@ def suppress_transients(y: np.ndarray, sr: int, threshold_db=15.0) -> tuple[np.n
     binh truot vai giay, mot tieng dap to se keo san len va xoa luon loi giang vien xung
     quanh) va sau buoc do (lam ram da duoc don, phan tieng dong con lai noi ro hon).
 
-    Tra ve (y da ghim, sua tai cho; cac vung da ghim
+    Tra ve (mang da ghim tren ban sao moi neu co ghim; cac vung da ghim
     [(bat_dau_s, ket_thuc_s, ghim_sau_nhat_db, luc_ghim_sau_nhat_s)]).
     """
+    from scipy.signal import butter
+
     if threshold_db is None or threshold_db <= 0:
         return y, []
     block = max(1, int(sr * _TRANSIENT_BLOCK_MS / 1000))
@@ -326,40 +347,33 @@ def suppress_transients(y: np.ndarray, sr: int, threshold_db=15.0) -> tuple[np.n
         peak = a + int(plateau[len(plateau) // 2])
         regions.append((a * block / sr, b * block / sr, float(total[peak]), (peak + 0.5) * block / sr))
 
-    # Luot 2: y = g_high * y + (g_low - g_high) * dai_duoi, chi o nhung lat co ghim. Lat
-    # vua tinh xong de cho, ghi sau khi lat ke tiep da loc xong: phan dem cua lat ke tiep
-    # phai la audio goc, chua bi ghim.
+    # Luot 2: out = g_high * y + (g_low - g_high) * dai_duoi, chi o nhung lat co ghim.
+    out = y.copy()
     factors = 10.0 ** (-cut / 20.0)
     block_centers = (np.arange(num_blocks) + 0.5) * block
-    write_pos = None
     for i in range(0, len(y), step):
         j = min(len(y), i + step)
-        fresh = None
         if total[max(0, i // block - 1):j // block + 2].max(initial=0.0) > 0:
             low_part = _low_band(y, i, j, sos)
             positions = np.arange(i, j, dtype=np.float64)
             g_low = np.interp(positions, block_centers, factors[0])
             g_high = np.interp(positions, block_centers, factors[1])
-            fresh = (i, g_high * y[i:j] + (g_low - g_high) * low_part)
-        if write_pos is not None:
-            y[write_pos[0]:write_pos[0] + len(write_pos[1])] = write_pos[1]
-        write_pos = fresh
-    if write_pos is not None:
-        y[write_pos[0]:write_pos[0] + len(write_pos[1])] = write_pos[1]
-    return y, regions
+            out[i:j] = g_high * y[i:j] + (g_low - g_high) * low_part
+    return out, regions
 
 
-def boost_and_normalize(y: np.ndarray, target_dBFS=-16.0) -> np.ndarray:
+def boost_and_normalize(y: NDArray[np.float32], target_dBFS: float = -16.0) -> NDArray[np.float32]:
     """Dua am luong tong the ve muc muc tieu, cat nguong ngay de khau do im lang nhin dung tin hieu se ghi ra."""
     current = measure_dbfs(y)
     if current == float("-inf"):
         return y
-    y *= np.float32(10.0 ** ((target_dBFS - current) / 20.0))
-    return np.clip(y, -1.0, 1.0, out=y)
+    out = y * np.float32(10.0 ** ((target_dBFS - current) / 20.0))
+    return np.clip(out, -1.0, 1.0, out=out)
 
 
-def find_speech_segments(y: np.ndarray, sr: int, min_silence_len=700,
-                         silence_thresh_db=-32.0) -> list:
+def find_speech_segments(
+    y: NDArray[np.float32], sr: int, min_silence_len: int = 700, silence_thresh_db: float = -32.0
+) -> list[list[int]]:
     """
     Tra ve danh sach [start_ms, end_ms] cua cac doan CO tieng noi.
     Ket qua giong pydub.detect_nonsilent nhung tinh bang mang cong don, O(n).
@@ -464,8 +478,13 @@ class TimeMap:
         return [[round(a, 3), round(b, 3)] for a, b in self.segments]
 
 
-def trim_silence(y: np.ndarray, sr: int, silence_thresh_offset=16,
-                 min_silence_len=700, keep_silence=300) -> tuple[np.ndarray, list[list[int]]]:
+def trim_silence(
+    y: NDArray[np.float32],
+    sr: int,
+    silence_thresh_offset: float = 16.0,
+    min_silence_len: int = 700,
+    keep_silence: int = 300,
+) -> tuple[NDArray[np.float32], list[list[int]]]:
     """
     Cat cac doan im lang dai, giu keep_silence ms dem hai dau, gop cac doan de len nhau.
     Tra ve (audio da cat, cac doan [a, b] (chi so mau tren y) duoc giu lai).
@@ -646,6 +665,16 @@ def main():
         print(f"Loi: {e}", file=sys.stderr)
         sys.exit(1)
 
+
+# ---------------------------------------------------------------- ban Rust (guzz_native)
+# Thay bang ban Rust cung ten, cung chu ky neu nap duoc; GUZZ_NATIVE_DISABLE=1 chay ban Python
+# o tren. Dat truoc alias ten cu va truoc main() de ca hai deu dung ban da thay.
+bandpass_filter = native.override("bandpass_filter", bandpass_filter)
+reduce_noise = native.override("reduce_noise", reduce_noise)
+suppress_transients = native.override("suppress_transients", suppress_transients)
+level_loudness = native.override("level_loudness", level_loudness)
+boost_and_normalize = native.override("boost_and_normalize", boost_and_normalize)
+trim_silence = native.override("trim_silence", trim_silence)
 
 
 # ---------------------------------------------------------------- ten cu (truoc khi doi sang tieng Anh)

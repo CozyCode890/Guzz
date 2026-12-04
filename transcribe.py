@@ -54,7 +54,7 @@ import diarization  # noqa: E402
 import video_io  # noqa: E402
 from app_paths import CONFIG_PATH, ensure_data_dir, log_path, migrate_legacy_logs  # noqa: E402
 from config import (  # noqa: E402
-    CONFLICT_NUMBER, CONFLICT_SKIP, DELIVERY_FILE, METHOD_GEMINI, METHOD_HYBRID, METHOD_PYANNOTE, SOURCE_CLEAN,
+    CONFLICT_NUMBER, CONFLICT_SKIP, DELIVERY_FILE, ENGINE_NATIVE, METHOD_GEMINI, METHOD_HYBRID, METHOD_PYANNOTE, SOURCE_CLEAN,
     SOURCE_ORIGINAL, Config, hash_value, is_transcribe_model, load_config, temp_root, upgrade_legacy_config,
 )
 from google_ai import GoogleAIError, Stopped  # noqa: E402
@@ -162,8 +162,13 @@ def audio_hash(cfg: Config, path: str, video_signature=None) -> str:
 
 
 def speaker_hash(cfg: Config, audio_key: str) -> str:
-    return _hash(audio_key, hash_value(cfg.diarization_source), cfg.diarization_model, cfg.diarization_num_speakers,
-                 cfg.diarization_min_speakers, cfg.diarization_max_speakers)
+    parts = [audio_key, hash_value(cfg.diarization_source), cfg.diarization_model, cfg.diarization_num_speakers,
+             cfg.diarization_min_speakers, cfg.diarization_max_speakers]
+    # Engine native ra ban do nguoi noi khac pyannote (va doi theo nguong): khong dung chung cache.
+    # Engine pyannote giu ma cu, de file dang lam do cua ban truoc chay tiep.
+    if cfg.diarization_engine == ENGINE_NATIVE:
+        parts.append(("native", cfg.diarization_cluster_threshold))
+    return _hash(*parts)
 
 
 def file_exists(path: str) -> bool:

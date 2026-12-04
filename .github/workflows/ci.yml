@@ -1,5 +1,6 @@
 # CI cua Guzz (Windows):
-#   push main / pull request : dung runtime that bang install.ps1, chay test tren chinh runtime do,
+#   push main / pull request : dung runtime that bang install.ps1 (ca guzz_native.pyd build tu rust\),
+#                              chay cargo test va test Python tren chinh runtime do,
 #                              build thu ban cai dat (nen nhanh), de lai o muc Artifacts 7 ngay.
 #   push tag v*              : nhu tren nhung nen toi da, roi tao GitHub Release kem GuzzSetup-<ban>.exe.
 #                              Tag phai khop VERSION trong gui/paths.py (vd VERSION = "1.2.0" -> tag v1.2.0).
@@ -38,9 +39,20 @@ jobs:
       - name: Lock khop pyproject.toml
         run: uv lock --check
 
+      # Rust co san tren windows-latest; install.ps1 thay cargo thi build guzz_native.pyd bang rust\build.ps1.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+
       - name: Dung runtime (Python standalone + thu vien trong uv.lock + ffmpeg)
         shell: powershell
         run: .\install.ps1 -NoShortcut
+
+      - name: Test Rust (cargo test)
+        shell: powershell
+        run: |
+          .\rust\build.ps1 -Test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test tren runtime se dong goi
         shell: powershell

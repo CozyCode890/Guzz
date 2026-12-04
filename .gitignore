@@ -24,3 +24,7 @@ Thumbs.db
 # Ban cai dat (installer/build.ps1): file xuat ra va anh tu tao
 installer/out/
 installer/assets/
+
+# Rust: thu muc build (rust/build.ps1 chep ket qua ra guzz_native.pyd o goc repo)
+rust/target/
+/guzz_native.pyd

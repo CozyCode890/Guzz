@@ -179,6 +179,36 @@ class TestConfig(unittest.TestCase):
                 config.load_config(p)
 
 
+    def test_diarization_engine(self):
+        cfg = config.load_config(DEFAULT_CONFIG_TEMPLATE)
+        self.assertEqual(cfg.diarization_engine, config.ENGINE_NATIVE)
+        self.assertEqual(cfg.diarization_cluster_threshold, 0.72)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "config.txt")
+            # Config cu chua co key engine: dung native.
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("[SPEAKERS]\nenabled = true\nmethod = pyannote\n")
+            cfg = config.load_config(p)
+            self.assertEqual((cfg.diarization_engine, cfg.diarization_cluster_threshold),
+                             (config.ENGINE_NATIVE, 0.72))
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("[SPEAKERS]\nengine = Pyannote\ncluster_threshold = 0.6\n")
+            cfg = config.load_config(p)
+            self.assertEqual((cfg.diarization_engine, cfg.diarization_cluster_threshold),
+                             (config.ENGINE_PYANNOTE, 0.6))
+            for bad, text in (("engine = torch\n", "engine"), ("cluster_threshold = cao\n", "cluster_threshold"),
+                              ("cluster_threshold = 0\n", "cluster_threshold")):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("[SPEAKERS]\n" + bad)
+                with self.assertRaises(ValueError) as ctx:
+                    config.load_config(p)
+                self.assertIn(text, str(ctx.exception))
+        with self.assertRaises(ValueError):
+            config.validate_config(config.Config(diarization_engine="torch"))
+        self.assertEqual(config.setting_attr("SPEAKERS", "engine"), "diarization_engine")
+        self.assertEqual(config.setting_attr("SPEAKERS", "cluster_threshold"), "diarization_cluster_threshold")
+
+
 class TestLegacyConfig(unittest.TestCase):
     """config.txt cua ban cu (section / key tieng Viet) van doc duoc va doi duoc sang dang moi."""
 

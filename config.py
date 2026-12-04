@@ -36,6 +36,11 @@ METHOD_PYANNOTE = "pyannote"     # pyannote tren may -> gui audio + ban do nguoi
 METHOD_GEMINI = "gemini"         # model *-transcribe tu tach nguoi noi
 METHOD_HYBRID = "hybrid"         # model *-transcribe cho moc tung tu, pyannote cho luot noi, ghep tren may
 DIARIZATION_METHODS = (METHOD_PYANNOTE, METHOD_GEMINI, METHOD_HYBRID)
+# Bo may tach nguoi noi tren may (cho cach pyannote va hybrid).
+ENGINE_NATIVE = "native"         # module Rust guzz_native, ONNX chay ngay trong app (runtime\diarization)
+ENGINE_PYANNOTE = "pyannote"     # diarization_worker.py trong runtime\nguoi_noi (torch + pyannote.audio)
+DIARIZATION_ENGINES = (ENGINE_NATIVE, ENGINE_PYANNOTE)
+DEFAULT_CLUSTER_THRESHOLD = 0.72
 DELIVERY_FILE = "file"           # ban do nguoi noi tai len thanh file .txt kem audio
 DELIVERY_TEXT = "text"           # ... hay chen thang vao cuoi prompt
 MAP_DELIVERY_METHODS = (DELIVERY_FILE, DELIVERY_TEXT)
@@ -340,6 +345,8 @@ class Config:
     # ---- [SPEAKERS] ----
     diarization_enabled: bool = False
     diarization_method: str = METHOD_PYANNOTE
+    diarization_engine: str = ENGINE_NATIVE
+    diarization_cluster_threshold: float = DEFAULT_CLUSTER_THRESHOLD
     diarization_python: str = "auto"
     diarization_model: str = "pyannote/speaker-diarization-community-1"
     diarization_model_dir: str = "auto"
@@ -683,6 +690,8 @@ def load_config(path: str = CONFIG_PATH) -> Config:
 
         diarization_enabled=_bool(spk.get("enabled"), False),
         diarization_method=spk.choice("method", METHOD_PYANNOTE, DIARIZATION_METHODS),
+        diarization_engine=spk.choice("engine", ENGINE_NATIVE, DIARIZATION_ENGINES),
+        diarization_cluster_threshold=spk.getfloat("cluster_threshold", DEFAULT_CLUSTER_THRESHOLD),
         diarization_python=(spk.get("python_path", "") or "").strip() or "auto",
         diarization_model=(spk.get("pyannote_model", "") or "").strip() or d.diarization_model,
         diarization_model_dir=(spk.get("model_dir", "") or "").strip() or "auto",
@@ -748,6 +757,7 @@ def validate_config(cfg: Config):
     # GUI dung lai Config tu cac o tren man hinh: chan gia tri la truoc khi ghi xuong config.txt.
     for section, key, value, choices in (
         ("SPEAKERS", "method", cfg.diarization_method, DIARIZATION_METHODS),
+        ("SPEAKERS", "engine", cfg.diarization_engine, DIARIZATION_ENGINES),
         ("SPEAKERS", "map_delivery", cfg.diarization_map_delivery, MAP_DELIVERY_METHODS),
         ("SPEAKERS", "device", cfg.diarization_device, DEVICES),
         ("SPEAKERS", "run_on", cfg.diarization_source, DIARIZATION_SOURCES),
@@ -780,6 +790,8 @@ def validate_config(cfg: Config):
     if cfg.diarization_min_speakers and cfg.diarization_max_speakers \
             and cfg.diarization_min_speakers > cfg.diarization_max_speakers:
         raise ValueError("[SPEAKERS] min_speakers lon hon max_speakers.")
+    if cfg.diarization_cluster_threshold <= 0:
+        raise ValueError("[SPEAKERS] cluster_threshold phai lon hon 0.")
     try:
         cfg.filename_template.format(**_template_values(FILENAME_FIELDS, dict.fromkeys(FILENAME_FIELDS, "x")))
     except (KeyError, IndexError, ValueError) as e:
@@ -949,6 +961,7 @@ _SETTING_ATTRS = {
     ("FALLBACK", "max_all_locked_wait_min"): "max_all_locked_wait_min",
     ("FALLBACK", "proactive_daily_lock"): "proactive_daily_lock",
     ("SPEAKERS", "enabled"): "diarization_enabled", ("SPEAKERS", "method"): "diarization_method",
+    ("SPEAKERS", "engine"): "diarization_engine", ("SPEAKERS", "cluster_threshold"): "diarization_cluster_threshold",
     ("SPEAKERS", "python_path"): "diarization_python", ("SPEAKERS", "pyannote_model"): "diarization_model",
     ("SPEAKERS", "model_dir"): "diarization_model_dir", ("SPEAKERS", "offline"): "diarization_offline",
     ("SPEAKERS", "device"): "diarization_device", ("SPEAKERS", "num_speakers"): "diarization_num_speakers",
@@ -1120,6 +1133,8 @@ if __name__ == "__main__":
     print(f"Nguoi noi      : {cfg.diarization_method if cfg.diarization_enabled else 'tat'}")
     if constraint_error(cfg):
         print(f"CANH BAO       : {constraint_error(cfg)}")
-    if cfg.requires_pyannote():
+    if cfg.requires_pyannote() and cfg.diarization_engine == ENGINE_NATIVE:
+        print(f"Bo may         : native (nguong gom cum {cfg.diarization_cluster_threshold:g})")
+    elif cfg.requires_pyannote():
         print(f"Python pyannote: {cfg.diarization_python_path()}")
         print(f"Model HF       : {cfg.diarization_model} ({cfg.hf_model_dir()})")
