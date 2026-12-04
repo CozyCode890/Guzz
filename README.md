@@ -27,10 +27,14 @@ Mốc thời gian trong bản chép lời luôn tính theo **tệp gốc**, kể
 Mọi thư viện nằm **trong thư mục app** (`runtime\`), không dùng Python hay ffmpeg của máy:
 
 ```
-runtime\python\      Python 3.12 embeddable + thư viện app (≈450 MB)
+runtime\python\      Python 3.12 standalone + thư viện app (≈450 MB)
 runtime\ffmpeg\      ffmpeg.exe
-runtime\nguoi_noi\   (tuỳ chọn) Python embeddable + torch + pyannote.audio (vài GB)
+runtime\nguoi_noi\   (tuỳ chọn) Python standalone + torch + pyannote.audio (vài GB)
 ```
+
+Python và thư viện do [uv](https://docs.astral.sh/uv/) quản lý: máy chưa có uv thì `install.ps1` tự tải bản
+ghim vào thư mục tạm. Python là bản standalone (python-build-standalone) nên chép cả thư mục `runtime\` sang
+máy khác vẫn chạy — bản cài đặt đóng gói đúng thư mục này.
 
 Mở PowerShell tại thư mục app:
 
@@ -55,8 +59,12 @@ Mở app\: shortcut **Guzz**\, hoặc `Guzz.cmd`\, hoặc
 `runtime\python\pythonw.exe gui\main.py "tệp 1.m4a" "tệp 2.mp3"`\.
 Mở app lần hai \(vd kéo tệp thả lên shortcut\) thì tệp được thêm vào cửa sổ đang mở\.
 
-Thư viện được ghim phiên bản trong `requirements.txt` \(cài `--no-deps`\, cố ý bỏ PySide6\-Addons
-≈550 MB và matplotlib vì app không dùng\) và `requirements_diarization.txt`\.
+Thư viện app khai báo trong `pyproject.toml`\, phiên bản cụ thể ghim trong `uv.lock` \(cố ý bỏ
+PySide6\-Addons ≈550 MB và matplotlib vì app không dùng\)\. Đổi thư viện\: sửa `pyproject.toml` rồi chạy
+`uv lock`\, sau đó `install.ps1` cài lại đúng bản khoá vào `runtime\python`\. Runtime nhận diện người nói ghim
+trong `requirements_diarization.txt`\, cũng cài bằng uv\.
+
+Lập trình\: `uv sync` tạo `.venv` cho test và công cụ\; app vẫn chạy bằng `runtime\python`\.
 
 ## 3. API key của Google AI Studio
 
@@ -285,8 +293,11 @@ Tệp xong thì xoá thư mục tạm (tắt được); lỗi giữa chừng th�
 ## 11. Kiểm thử
 
 ```powershell
-.\runtime\python\python.exe -m unittest discover -s tests
+uv run python -m unittest discover -s tests
 ```
+
+\(Không có uv thì `.\runtime\python\python.exe -m unittest discover -s tests` cũng chạy được\.\) CI trên GitHub
+chạy đúng lệnh này mỗi lần push\, xem mục 12\.
 
 Có test cho\: gọi Google \(giả lập HTTP\: tải lên 2 tệp\, tách người nói\, word\_info\, phân loại 429 ngày\/phút\,
 500 high demand\, 400 Input blocked\, điều tiết token và yêu cầu\/phút\)\, sổ hạn mức \(giờ Pacific\, khoá\, lưu
@@ -312,4 +323,4 @@ luồng giao diện vẫn chạy chứ không đứng hình\.
     thư mục app\, icon `gui\assets\icon.ico`\. Có thể đăng ký \"Open with\" với `"%1"`\.
 - Runtime nhận diện người nói có thể là thành phần tuỳ chọn \(vài GB\)\. Muốn máy không mạng dùng được
     ngay\: chép `data\hf` sang `runtime\hf` rồi đóng gói — app tự dùng `runtime\hf` nếu có\.
-- Python embeddable cần Universal CRT, có sẵn trên Windows 10.
+- Python standalone cần Universal CRT, có sẵn trên Windows 10.

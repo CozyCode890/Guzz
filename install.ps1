@@ -3,9 +3,10 @@
 #  Tao runtime CUC BO cho Guzz ngay trong thu muc app, khong dung Python / ffmpeg
 #  cua he thong. Nho vay sau nay dong goi ban cai dat chi can chep ca thu muc.
 #
-#      runtime\python\      Python embeddable + thu vien cua app (requirements.txt)
+#      runtime\python\      Python standalone (uv tai ve) + thu vien cua app, dung phien ban
+#                           ghim trong uv.lock (khai bao o pyproject.toml)
 #      runtime\ffmpeg\      ffmpeg.exe
-#      runtime\nguoi_noi\   (tuy chon) Python embeddable + torch + pyannote.audio
+#      runtime\nguoi_noi\   (tuy chon) Python standalone + torch + pyannote.audio
 #                           (giu ten thu muc cu de GoogleAITranscribe dung chung duoc)
 #
 #  Viet cho Windows PowerShell 5.1 (co san tren Windows 10), chay duoc ca PowerShell 7.
@@ -40,6 +41,8 @@ $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $PythonVersion = "3.12.10"
+# uv: dung ban co san tren may (PATH), khong co thi tai dung ban nay vao thu muc tam.
+$UvVersion = "0.12.3"
 $TorchVersion = "2.14.0"
 $TorchaudioVersion = "2.11.0"
 
@@ -105,26 +108,62 @@ function Invoke-ExeQuiet($exe, [string[]]$arguments) {
 }
 
 # ---------------------------------------------------------------------------
-#  Python embeddable: giai nen, bat "import site" de doc Lib\site-packages, cai pip.
+#  uv: quan ly Python va thu vien. Co san tren may thi dung, khong thi tai ban ghim.
 # ---------------------------------------------------------------------------
-function New-EmbeddedPython($folder) {
-    $py = Join-Path $folder "python.exe"
-    if (-not (Test-Path $py)) {
-        $zip = Join-Path $DownloadDir "python-$PythonVersion-embed-amd64.zip"
-        Get-RemoteFile "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip" $zip
-        Write-Info "Giai nen Python $PythonVersion vao $folder"
-        Expand-Archive -Path $zip -DestinationPath $folder -Force
-        $pth = Get-ChildItem -Path $folder -Filter "python*._pth" | Select-Object -First 1
-        $lines = Get-Content $pth.FullName | ForEach-Object { $_ -replace '^\s*#\s*import site', 'import site' }
-        Set-Content -Path $pth.FullName -Value $lines -Encoding ASCII
+function Get-Uv {
+    $cmd = Get-Command uv.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $dir = Join-Path $DownloadDir "uv"
+    $uv = Get-ChildItem -Path $dir -Recurse -Filter "uv.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $uv) {
+        $zip = Join-Path $DownloadDir "uv-$UvVersion.zip"
+        Get-RemoteFile "https://github.com/astral-sh/uv/releases/download/$UvVersion/uv-x86_64-pc-windows-msvc.zip" $zip
+        Expand-Archive -Path $zip -DestinationPath $dir -Force
+        $uv = Get-ChildItem -Path $dir -Recurse -Filter "uv.exe" | Select-Object -First 1
+        if (-not $uv) { Stop-Install "Khong thay uv.exe trong $zip" }
     }
-    if ((Invoke-ExeQuiet $py @("-m", "pip", "--version")) -ne 0) {
-        $getPip = Join-Path $DownloadDir "get-pip.py"
-        Get-RemoteFile "https://bootstrap.pypa.io/get-pip.py" $getPip
-        Write-Info "Cai pip cho $folder"
-        Invoke-Exe $py @($getPip, "--no-warn-script-location")
+    return $uv.FullName
+}
+
+# ---------------------------------------------------------------------------
+#  Python standalone (python-build-standalone, uv tai ve): chep ca thu muc sang may khac
+#  van chay, nen installer dong goi duoc. Khong dang ky vao Windows, khong them PATH.
+#  -ReplaceEmbedded: thu muc dang la Python embeddable cu (co python3xx._pth) thi thay moi.
+# ---------------------------------------------------------------------------
+function New-StandalonePython($folder, [switch]$ReplaceEmbedded) {
+    $py = Join-Path $folder "python.exe"
+    $embedded = Get-ChildItem -Path $folder -Filter "python*._pth" -ErrorAction SilentlyContinue
+    if ($ReplaceEmbedded -and $embedded) {
+        Write-Info "Thay Python embeddable cu trong $folder bang Python standalone" "Yellow"
+        Remove-Item -Recurse -Force $folder
+    }
+    if (-not (Test-Path $py)) {
+        $store = Join-Path $DownloadDir "python"
+        $previous = $env:UV_PYTHON_INSTALL_DIR
+        $env:UV_PYTHON_INSTALL_DIR = $store
+        try {
+            Invoke-Exe $Uv @("python", "install", $PythonVersion, "--no-bin", "--no-registry")
+        } finally {
+            $env:UV_PYTHON_INSTALL_DIR = $previous
+        }
+        $src = Get-ChildItem -Path $store -Directory -Filter "cpython-$PythonVersion-*" | Select-Object -First 1
+        if (-not $src) { Stop-Install "uv khong tai duoc Python $PythonVersion" }
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $folder) | Out-Null
+        Move-Item $src.FullName $folder
+        # Thu muc nay chi app dung: cho uv cai thang goi vao, khong can venv.
+        Get-ChildItem -Path (Join-Path $folder "Lib") -Filter "EXTERNALLY-MANAGED" -ErrorAction SilentlyContinue |
+            Remove-Item -Force
     }
     return $py
+}
+
+# Cai DUNG cac goi trong uv.lock vao runtime\python (go ca goi thua).
+function Install-AppPackages($py) {
+    $lock = Join-Path $DownloadDir "requirements.lock.txt"
+    Invoke-Exe $Uv @("export", "--project", $AppDir, "--frozen", "--no-dev", "--no-emit-project",
+                     "--quiet", "--output-file", $lock)
+    # copy: runtime phai tu du, khong dung chung file (hardlink) voi cache cua uv.
+    Invoke-Exe $Uv @("pip", "sync", "--python", $py, "--link-mode", "copy", $lock)
 }
 
 # ---------------------------------------------------------------------------
@@ -186,11 +225,12 @@ function New-Shortcuts {
 # ---------------------------------------------------------------------------
 #  1. Runtime cua app
 # ---------------------------------------------------------------------------
+$Uv = Get-Uv
+
 if (-not $DiarizationOnly) {
     Write-Info "==== Runtime cua app ====" "Green"
-    $py = New-EmbeddedPython $PyApp
-    # --no-deps: requirements.txt da liet ke du, bo PySide6-Addons va matplotlib khong can.
-    Invoke-Exe $py @("-m", "pip", "install", "--no-deps", "--no-warn-script-location", "-r", (Join-Path $AppDir "requirements.txt"))
+    $py = New-StandalonePython $PyApp -ReplaceEmbedded
+    Install-AppPackages $py
     Install-Ffmpeg
     Invoke-Exe $py @("-c", "import numpy, scipy, noisereduce, PySide6.QtNetwork, PySide6.QtSvgWidgets, qfluentwidgets; print('App runtime OK, PySide6', PySide6.__version__)")
     if (-not $NoShortcut) { New-Shortcuts }
@@ -201,7 +241,8 @@ if (-not $DiarizationOnly) {
 # ---------------------------------------------------------------------------
 if ($Diarization -or $DiarizationOnly) {
     Write-Info "==== Runtime nhan dien nguoi noi (torch + pyannote.audio) ====" "Green"
-    $py = New-EmbeddedPython $PyDiarization
+    # Runtime cu (embeddable + vai GB torch) van chay duoc: giu nguyen, chi cai them goi.
+    $py = New-StandalonePython $PyDiarization
 
     if ($Cpu) {
         $tags = @("cpu")
@@ -217,13 +258,13 @@ if ($Diarization -or $DiarizationOnly) {
     $torchInstalled = $false
     foreach ($tag in $tags) {
         Write-Info "Cai torch $TorchVersion + torchaudio $TorchaudioVersion ($tag)..."
-        & $py -m pip install --no-warn-script-location "torch==$TorchVersion" "torchaudio==$TorchaudioVersion" --index-url "https://download.pytorch.org/whl/$tag" | Out-Host
+        & $Uv pip install --python $py --link-mode copy "torch==$TorchVersion" "torchaudio==$TorchaudioVersion" --index-url "https://download.pytorch.org/whl/$tag" | Out-Host
         if ($LASTEXITCODE -eq 0) { $torchInstalled = $true; break }
         Write-Info "Ban $tag khong cai duoc, thu ban khac..." "Yellow"
     }
     if (-not $torchInstalled) { Stop-Install "Khong cai duoc torch." }
 
-    Invoke-Exe $py @("-m", "pip", "install", "--no-warn-script-location", "-r", (Join-Path $AppDir "requirements_diarization.txt"))
+    Invoke-Exe $Uv @("pip", "install", "--python", $py, "--link-mode", "copy", "-r", (Join-Path $AppDir "requirements_diarization.txt"))
     Invoke-Exe $py @("-c", "import torch, pyannote.audio; print('torch', torch.__version__, '| CUDA:', torch.cuda.is_available(), '| pyannote', pyannote.audio.__version__)")
 
     Write-Info ""

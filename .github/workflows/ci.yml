@@ -1,0 +1,94 @@
+# CI cua Guzz (Windows):
+#   push main / pull request : dung runtime that bang install.ps1, chay test tren chinh runtime do,
+#                              build thu ban cai dat (nen nhanh), de lai o muc Artifacts 7 ngay.
+#   push tag v*              : nhu tren nhung nen toi da, roi tao GitHub Release kem GuzzSetup-<ban>.exe.
+#                              Tag phai khop VERSION trong gui/paths.py (vd VERSION = "1.2.0" -> tag v1.2.0).
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.3"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Lock khop pyproject.toml
+        run: uv lock --check
+
+      - name: Dung runtime (Python standalone + thu vien trong uv.lock + ffmpeg)
+        shell: powershell
+        run: .\install.ps1 -NoShortcut
+
+      - name: Test tren runtime se dong goi
+        shell: powershell
+        run: |
+          .\runtime\python\python.exe -m unittest discover -s tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Kiem tag khop VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: powershell
+        run: |
+          $paths = Get-Content gui\paths.py -Raw
+          if ($paths -notmatch 'VERSION\s*=\s*"([^"]+)"') { throw "Khong doc duoc VERSION" }
+          $tag = "${{ github.ref_name }}".TrimStart("v")
+          if ($Matches[1] -ne $tag) { throw "Tag v$tag khac VERSION $($Matches[1]) trong gui\paths.py" }
+
+      - name: Inno Setup
+        shell: powershell
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and -not (Get-Command iscc.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build ban cai dat
+        shell: powershell
+        run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) { .\installer\build.ps1 } else { .\installer\build.ps1 -Nhanh }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: GuzzSetup
+          path: installer/out/GuzzSetup-*.exe
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 90 || 7 }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: GuzzSetup
+          path: out
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/GuzzSetup-*.exe
+          generate_release_notes: true

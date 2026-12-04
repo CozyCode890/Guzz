@@ -415,9 +415,9 @@ _TABLE = {
     "nn_check_fail": ("Môi trường chưa sẵn sàng", "Environment not ready"),
     "nn_install_title": ("Cài runtime phân biệt người nói", "Install the speaker recognition runtime"),
     "nn_install_body": (
-        "Một cửa sổ PowerShell sẽ tải Python embeddable, torch và pyannote.audio về runtime riêng (khoảng 3-5 GB với "
+        "Một cửa sổ PowerShell sẽ tải Python, torch và pyannote.audio về runtime riêng (khoảng 3-5 GB với "
         "bản GPU). Máy không có GPU NVIDIA sẽ tự cài bản CPU. Trong lúc cài, app vẫn dùng được bình thường.",
-        "A PowerShell window will download embeddable Python, torch and pyannote.audio into a separate runtime (about "
+        "A PowerShell window will download Python, torch and pyannote.audio into a separate runtime (about "
         "3-5 GB for the GPU build). Machines without an NVIDIA GPU get the CPU build. The app stays usable while it "
         "installs.",
     ),

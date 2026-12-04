@@ -17,3 +17,10 @@ venv/
 .vscode/
 .idea/
 Thumbs.db
+
+# Agent con (skill guzz-agy): brief, ket qua, diff
+.agy/
+
+# Ban cai dat (installer/build.ps1): file xuat ra va anh tu tao
+installer/out/
+installer/assets/

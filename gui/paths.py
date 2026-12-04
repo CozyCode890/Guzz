@@ -1,8 +1,8 @@
 """
 paths.py
 Dua thu muc code (APP_DIR) va gui/ vao sys.path roi xuat lai cac duong dan cua
-app_paths.py. Python embeddable (runtime\\python) doc file ._pth nen KHONG tu them
-thu muc cua script vao sys.path, vi vay main.py import file nay dau tien.
+app_paths.py. Python embeddable (runtime\\python cua ban cai cu) doc file ._pth nen KHONG
+tu them thu muc cua script vao sys.path, vi vay main.py import file nay dau tien.
 """
 
 import os

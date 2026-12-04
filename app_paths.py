@@ -15,8 +15,8 @@ muc dang phat trien, hoac ban giai nen chay khong can cai) thi du lieu nam ngay
 trong APP_DIR\\data. Bien moi truong GUZZ_DATA_DIR ghi de ca hai (de chay thu).
 
 Runtime cuc bo (install.ps1 tao ra), khong dung Python / ffmpeg cua he thong:
-    runtime\\python\\      Python embeddable + thu vien cua app
-    runtime\\nguoi_noi\\   Python embeddable + torch + pyannote.audio (giu ten thu muc cu:
+    runtime\\python\\      Python standalone (uv) + thu vien cua app (uv.lock)
+    runtime\\nguoi_noi\\   Python standalone (uv) + torch + pyannote.audio (giu ten thu muc cu:
                           GoogleAITranscribe tim runtime nay cua Guzz de dung chung)
     runtime\\ffmpeg\\      ffmpeg.exe
     runtime\\hf\\          (tuy chon) model Hugging Face dong goi san

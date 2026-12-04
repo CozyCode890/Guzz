@@ -1,0 +1,40 @@
+# Thu vien cua Guzz, do uv quan ly (uv.lock ghim phien ban cu the).
+#   Lap trinh / chay test:  uv sync  ->  uv run python -m unittest discover -s tests
+#   Runtime cua app (runtime\python, installer dong goi ca thu muc nay): install.ps1 dung uv
+#   tai Python standalone roi cai dung cac goi trong uv.lock vao do.
+# Co y KHONG cai:
+#   PySide6 / PySide6-Addons (~550 MB: WebEngine, Multimedia...): app chi dung QtCore, QtGui,
+#       QtWidgets, QtNetwork, QtSvg, QtXml, deu nam trong PySide6-Essentials.
+#   matplotlib: noisereduce chi dung trong noisereduce.plotting, app khong import.
+#       (noisereduce khai bao matplotlib la phu thuoc, nen phai loai ra o [tool.uv] ben duoi.)
+[project]
+name = "guzz"
+version = "1.2.0"
+description = "Chuyen am thanh va video thanh ban chep loi bang Google AI Studio"
+requires-python = "==3.12.*"
+dependencies = [
+    "numpy==2.5.3",
+    "scipy==1.18.1",
+    "noisereduce==3.0.3",
+    "joblib==1.6.0",
+    "cloudpickle==3.1.2",
+    "tqdm==4.70.1",
+    "colorama==0.4.6",
+    "shiboken6==6.11.2",
+    "PySide6-Essentials==6.11.2",
+    "PySide6-Fluent-Widgets==1.11.3",
+    "PySideSix-Frameless-Window==0.8.2",
+    "darkdetect==0.8.0",
+    "pywin32==312; sys_platform == 'win32'",
+]
+
+[tool.uv]
+# App khong phai thu vien de cai: uv chi quan ly moi truong, khong build goi "guzz".
+package = false
+# Bo cac goi noisereduce / PySide6-Fluent-Widgets keo theo ma app khong dung (xem dau file).
+override-dependencies = [
+    "matplotlib; sys_platform == 'never'",
+    "PySide6; sys_platform == 'never'",
+    "PySide6-Addons; sys_platform == 'never'",
+]
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
