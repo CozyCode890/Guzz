@@ -5,7 +5,7 @@ import os
 import subprocess
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout
+from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     CaptionLabel, CardWidget, DoubleSpinBox, EditableComboBox, FluentIcon, HyperlinkButton,
     IndeterminateProgressRing, InfoBar, InfoBarPosition, LineEdit, MessageBox, PasswordLineEdit,
@@ -31,6 +31,9 @@ _MODES = model_ui.DIARIZATION_MODES
 _MODE_DESCRIPTIONS = {config.METHOD_PYANNOTE: "nn_mode_pyannote_desc", config.METHOD_GEMINI: "nn_mode_gemini_desc",
                       config.METHOD_HYBRID: "nn_mode_hybrid_desc"}
 _MODEL_PYANNOTE = ["pyannote/speaker-diarization-community-1", "pyannote/speaker-diarization-3.1"]
+# Ten thanh phan trong diarization.native_status -> khoa dich.
+_NATIVE_PART_KEYS = {"module": "nn_env_native_module", "onnxruntime": "nn_env_native_ort",
+                     "segmentation": "nn_env_native_seg", "embedding": "nn_env_native_emb"}
 
 
 def _float_spin(low, high, step, decimals=1):
@@ -60,6 +63,7 @@ class SpeakerPage(ScrollPage):
         self._cards: list[GroupCard] = []
         self._model_update_pending = False
         self._reload_pending = False
+        self._checking_native = False     # bo may cua lan Kiem tra dang chay (doi combo giua chung khong anh huong)
 
         self.title = TitleLabel(tr("nn_title"), frame)
         root.addWidget(self.title)
@@ -91,8 +95,18 @@ class SpeakerPage(ScrollPage):
         self.requirement_label.setWordWrap(True)
         card.box.addWidget(self.requirement_label)
 
-        # ---- B. Moi truong pyannote ----
-        self.env_card = card = self._card("nn_section_env", "nn_env_hint")
+        # ---- B. Bo may nhan dien: native (guzz_native + ONNX) hoac pyannote (runtime torch) ----
+        self.env_card = card = self._card("nn_section_env")
+        self.engine_row = card.add(ComboRow("nn_engine", [(config.ENGINE_NATIVE, "nn_engine_native"),
+                                                          (config.ENGINE_PYANNOTE, "nn_engine_pyannote")],
+                                            card, width=380))
+        self.engine_row.changed.connect(self._on_engine_changed)
+        self.engine_hint = hint_label("nn_engine_hint", card)
+        card.box.addWidget(self.engine_hint)
+        # Huong dan lan dau, doi theo bo may dang chon (xem _apply_engine).
+        self.setup_hint = hint_label("", card)
+        card.box.addWidget(self.setup_hint)
+        card.box.addSpacing(4)
         self.env_label = CaptionLabel("", card)
         self.env_label.setWordWrap(True)
         card.box.addWidget(self.env_label)
@@ -115,31 +129,37 @@ class SpeakerPage(ScrollPage):
         self.check_label.setWordWrap(True)
         card.box.addWidget(self.check_label)
 
-        card.box.addSpacing(8)
-        self.token_label = StrongBodyLabel(tr("nn_token_section"), card)
-        card.box.addWidget(self.token_label)
-        self.token_hint = hint_label("nn_token_hint", card, diarization.token_file_path())
-        card.box.addWidget(self.token_hint)
+        # Token Hugging Face: chi engine pyannote can, gom vao mot khung de an/hien mot lan.
+        self.token_box = token_box = QWidget(card)
+        token_layout = QVBoxLayout(token_box)
+        token_layout.setContentsMargins(0, 8, 0, 0)
+        token_layout.setSpacing(4)
+        self.token_label = StrongBodyLabel(tr("nn_token_section"), token_box)
+        token_layout.addWidget(self.token_label)
+        self.token_hint = hint_label("nn_token_hint", token_box, diarization.token_file_path())
+        token_layout.addWidget(self.token_hint)
         token_row = QHBoxLayout()
-        self.token_edit = PasswordLineEdit(card)
+        self.token_edit = PasswordLineEdit(token_box)
         self.token_edit.setPlaceholderText(tr("nn_token_placeholder"))
-        self.btn_save_token = PrimaryPushButton(FluentIcon.SAVE, tr("nn_btn_save_token"), card)
-        self.btn_delete_token = PushButton(FluentIcon.DELETE, tr("nn_btn_delete_token"), card)
+        self.btn_save_token = PrimaryPushButton(FluentIcon.SAVE, tr("nn_btn_save_token"), token_box)
+        self.btn_delete_token = PushButton(FluentIcon.DELETE, tr("nn_btn_delete_token"), token_box)
         self.btn_save_token.clicked.connect(self._save_token)
         self.btn_delete_token.clicked.connect(self._delete_token)
         token_row.addWidget(self.token_edit, 1)
         token_row.addWidget(self.btn_save_token)
         token_row.addWidget(self.btn_delete_token)
-        card.box.addLayout(token_row)
+        token_layout.addLayout(token_row)
         link_row = QHBoxLayout()
-        self.token_status_label = CaptionLabel("", card)
+        self.token_status_label = CaptionLabel("", token_box)
         self.terms_link = HyperlinkButton("https://huggingface.co/" + _MODEL_PYANNOTE[0],
-                                          tr("nn_link_accept_terms"), card)
-        self.link_token = HyperlinkButton("https://huggingface.co/settings/tokens", tr("nn_link_create_token"), card)
+                                          tr("nn_link_accept_terms"), token_box)
+        self.link_token = HyperlinkButton("https://huggingface.co/settings/tokens", tr("nn_link_create_token"),
+                                          token_box)
         link_row.addWidget(self.token_status_label, 1)
         link_row.addWidget(self.terms_link)
         link_row.addWidget(self.link_token)
-        card.box.addLayout(link_row)
+        token_layout.addLayout(link_row)
+        card.box.addWidget(token_box)
 
         card.box.addSpacing(8)
         self.pyannote_model_combo = EditableComboBox()
@@ -152,12 +172,18 @@ class SpeakerPage(ScrollPage):
         self.timeout_spin = _int_spin(1, 600, 5)
         self.python_row = PathRow("nn_python", card, "python.exe (python.exe)", "nn_auto")
         self.model_dir_row = PathRow("nn_model_dir", card, "thu_muc", "nn_auto")
-        card.add(
-            self.python_row,
-            SettingRow("nn_pyannote_model", self.pyannote_model_combo, card),
-            self.model_dir_row,
-        )
+        self.pyannote_model_row = SettingRow("nn_pyannote_model", self.pyannote_model_combo, card)
+        card.add(self.python_row, self.pyannote_model_row, self.model_dir_row)
         self.offline_row = card.add(SwitchRow("nn_offline", "nn_offline_hint", card))
+        # Nguong gop giong: chi engine native dung.
+        self.threshold_spin = _float_spin(0.30, 1.50, 0.01, 2)
+        self.threshold_spin.setValue(config.DEFAULT_CLUSTER_THRESHOLD)
+        self.threshold_row = card.add(SettingRow("nn_cluster_threshold", self.threshold_spin, card))
+        self.threshold_hint = hint_label("nn_cluster_threshold_hint", card, f"{config.DEFAULT_CLUSTER_THRESHOLD:g}")
+        card.box.addWidget(self.threshold_hint)
+        self._pyannote_only = (self.token_box, self.python_row, self.pyannote_model_row, self.model_dir_row,
+                               self.offline_row)
+        self._native_only = (self.threshold_row, self.threshold_hint)
         self.device_row = card.add(ComboRow("nn_device", [("auto", "nn_device_auto"), ("cuda", "nn_device_cuda"),
                                                           ("cpu", "nn_device_cpu")], card))
         self.num_speakers_row = card.add(SettingRow("nn_num_speakers", self.num_speakers_spin, card))
@@ -251,6 +277,7 @@ class SpeakerPage(ScrollPage):
         translator.retranslate.connect(self._retranslate)
         events.config_changed.connect(self._on_config_changed)
         events.quota_changed.connect(self._on_quota_changed)
+        self._apply_engine()
         self._load_data()
 
     def _card(self, title_key, hint_key=None) -> GroupCard:
@@ -297,6 +324,9 @@ class SpeakerPage(ScrollPage):
             InfoBar.error(tr("nn_title"), str(e), parent=self, position=InfoBarPosition.TOP)
             return
         self._cfg = cfg
+        self.engine_row.select(cfg.diarization_engine)
+        self.threshold_spin.setValue(cfg.diarization_cluster_threshold)
+        self._apply_engine()
         self.enable_row.switch.setChecked(cfg.diarization_enabled)
         self._update_model()
         method = config.closest_alternative_method(cfg.model, cfg.diarization_method)
@@ -346,6 +376,8 @@ class SpeakerPage(ScrollPage):
             self._cfg,
             diarization_enabled=self.enable_row.switch.isChecked(),
             diarization_method=self._method,
+            diarization_engine=self._engine(),
+            diarization_cluster_threshold=round(self.threshold_spin.value(), 2),
             diarization_python=self.python_row.text() or "auto",
             diarization_model=self.pyannote_model_combo.currentText().strip() or config.Config.diarization_model,
             diarization_model_dir=self.model_dir_row.text() or "auto",
@@ -394,6 +426,8 @@ class SpeakerPage(ScrollPage):
             cio.set_values({
                 ("SPEAKERS", "enabled"): bool_txt(cfg.diarization_enabled),
                 ("SPEAKERS", "method"): cfg.diarization_method,
+                ("SPEAKERS", "engine"): cfg.diarization_engine,
+                ("SPEAKERS", "cluster_threshold"): fmt(cfg.diarization_cluster_threshold),
                 ("SPEAKERS", "python_path"): cfg.diarization_python,
                 ("SPEAKERS", "pyannote_model"): cfg.diarization_model,
                 ("SPEAKERS", "model_dir"): cfg.diarization_model_dir,
@@ -478,6 +512,28 @@ class SpeakerPage(ScrollPage):
         self.constraint_hint.setVisible(not is_pyannote)
         self._update_status()
 
+    def _engine(self) -> str:
+        return self.engine_row.value() or config.ENGINE_NATIVE
+
+    def _is_native(self) -> bool:
+        return self._engine() == config.ENGINE_NATIVE
+
+    def _apply_engine(self):
+        """Chi hien nhung gi bo may dang chon can (chua can bam Luu)."""
+        native = self._is_native()
+        for w in self._pyannote_only:
+            w.setVisible(not native)
+        for w in self._native_only:
+            w.setVisible(native)
+        self.setup_hint.setText(tr("nn_env_native_hint" if native else "nn_env_hint"))
+
+    def _on_engine_changed(self, *_):
+        self._apply_engine()
+        # Ket qua kiem tra cu thuoc engine kia: xoa di cho khoi nham.
+        if not (self.check_thread and self.check_thread.isRunning()):
+            self.check_label.setText("")
+        self._update_status()
+
     def _update_num_speakers(self, *_):
         exact = self.num_speakers_spin.value() > 0
         self.min_speakers_row.setEnabled(not exact)
@@ -513,14 +569,20 @@ class SpeakerPage(ScrollPage):
             self.token_status_label.setText(tr("nn_token_status_other", source))
         self.btn_delete_token.setEnabled(source == diarization.token_file_path())
 
-        python = cfg.diarization_python_path()
-        has_python = os.path.isfile(python)
-        has_model = diarization.is_model_downloaded(cfg)
-        lines = [
-            ("✔ " if has_python else "✘ ") + tr("nn_env_python", python),
-            ("✔ " if token else "✘ ") + tr("nn_env_token"),
-            ("✔ " if has_model else "• ") + tr("nn_env_model", cfg.hf_model_dir()),
-        ]
+        if diarization.is_native(cfg):
+            lines = [("✔ " if ok else "✘ ") + tr(_NATIVE_PART_KEYS.get(name, name), path)
+                     for name, ok, path in diarization.native_status(cfg)]
+            ready = diarization.missing_python_error(cfg) is None
+        else:
+            python = cfg.diarization_python_path()
+            has_python = os.path.isfile(python)
+            has_model = diarization.is_model_downloaded(cfg)
+            lines = [
+                ("✔ " if has_python else "✘ ") + tr("nn_env_python", python),
+                ("✔ " if token else "✘ ") + tr("nn_env_token"),
+                ("✔ " if has_model else "• ") + tr("nn_env_model", cfg.hf_model_dir()),
+            ]
+            ready = bool(has_python and (token or has_model))
         self.env_label.setText("\n".join(lines))
         self.python_row.field.setPlaceholderText(tr("nn_auto_path", cfg.diarization_python_path()
                                                     if not self.python_row.text() else ""))
@@ -534,7 +596,6 @@ class SpeakerPage(ScrollPage):
             self.requirement_label.setText(tr("nn_req_gemini", cfg.model))
             self.requirement_label.setTextColor(*SUCCESS_COLOR)
         else:
-            ready = has_python and (token or has_model)
             self.requirement_label.setText(tr("nn_req_ready" if ready else "nn_req_missing", cfg.model))
             self.requirement_label.setTextColor(*(SUCCESS_COLOR if ready else ERROR_COLOR))
 
@@ -560,16 +621,18 @@ class SpeakerPage(ScrollPage):
     def _check(self):
         if self.check_thread and self.check_thread.isRunning():
             return
-        # Token dang go tren man hinh (chua Luu) van dung de kiem tra.
+        cfg = self._config_on_screen()
+        self._checking_native = diarization.is_native(cfg)
+        # Token dang go tren man hinh (chua Luu) van dung de kiem tra (chi engine pyannote can token).
         new_token = self.token_edit.text().strip()
-        if new_token:
+        if new_token and not self._checking_native:
             diarization.save_token(new_token)
             self.token_edit.clear()
         self.btn_check.setEnabled(False)
         self.spinner.show()
         self.check_label.setText(tr("nn_checking"))
         self.check_label.setTextColor("#8a8a8a", "#8a8a8a")
-        self.check_thread = CheckDiarizationThread(self._config_on_screen(), self)
+        self.check_thread = CheckDiarizationThread(cfg, self)
         self.check_thread.line.connect(lambda d: self.check_label.setText(d))
         self.check_thread.done.connect(self._on_check_done)
         self.check_thread.start()
@@ -579,8 +642,12 @@ class SpeakerPage(ScrollPage):
         self.spinner.hide()
         self._update_status()
         if ok:
-            details = tr("nn_check_ok", info.get("thiet_bi", "?"), info.get("gpu") or "CPU",
-                         info.get("torch", "?"), info.get("pyannote", "?"))
+            if getattr(self, "_checking_native", False):
+                details = tr("nn_check_ok_native", info.get("thiet_bi", "?"), info.get("gpu") or "CPU",
+                             info.get("ort_version", "?"))
+            else:
+                details = tr("nn_check_ok", info.get("thiet_bi", "?"), info.get("gpu") or "CPU",
+                             info.get("torch", "?"), info.get("pyannote", "?"))
             self.check_label.setText(details)
             self.check_label.setTextColor(*SUCCESS_COLOR)
             InfoBar.success(tr("nn_title"), tr("nn_check_ok_short"), parent=self, position=InfoBarPosition.TOP)
@@ -592,7 +659,11 @@ class SpeakerPage(ScrollPage):
                           position=InfoBarPosition.TOP, duration=10000)
 
     def _install_runtime(self):
-        box = MessageBox(tr("nn_install_title"), tr("nn_install_body"), self.window())
+        native = self._is_native()
+        if native:
+            box = MessageBox(tr("nn_install_native_title"), tr("nn_install_native_body"), self.window())
+        else:
+            box = MessageBox(tr("nn_install_title"), tr("nn_install_body"), self.window())
         box.yesButton.setText(tr("nn_install_yes"))
         box.cancelButton.setText(tr("common_cancel"))
         if not box.exec():
@@ -600,16 +671,19 @@ class SpeakerPage(ScrollPage):
         if not os.path.isfile(INSTALL_SCRIPT):
             InfoBar.error(tr("nn_title"), INSTALL_SCRIPT, parent=self, position=InfoBarPosition.TOP)
             return
-        # Cua so PowerShell rieng de nguoi dung thay tien do pip; app van dung duoc trong luc do.
+        # Cua so PowerShell rieng de nguoi dung thay tien do cai; app van dung duoc trong luc do.
         subprocess.Popen(
             ["powershell.exe", "-NoProfile", "-NoExit", "-ExecutionPolicy", "Bypass", "-File", INSTALL_SCRIPT,
-             "-DiarizationOnly"],
+             "-NativeOnly" if native else "-DiarizationOnly"],
             cwd=APP_DIR, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
         InfoBar.info(tr("nn_title"), tr("nn_install_started"), parent=self, position=InfoBarPosition.TOP,
                      duration=10000)
 
     def _open_model_folder(self):
-        p = self._config_on_screen().hf_model_dir()
+        if self._is_native():
+            p = os.path.dirname(diarization.NATIVE_SEG_MODEL)
+        else:
+            p = self._config_on_screen().hf_model_dir()
         os.makedirs(p, exist_ok=True)
         open_with_windows(p)
 
@@ -633,6 +707,9 @@ class SpeakerPage(ScrollPage):
         self.btn_open_models.setText(tr("nn_btn_open_models"))
         self.btn_change_model.setText(tr("nn_btn_change_model"))
         self._update_model()
+        self.engine_hint.setText(tr("nn_engine_hint"))
+        self.threshold_hint.setText(tr("nn_cluster_threshold_hint", f"{config.DEFAULT_CLUSTER_THRESHOLD:g}"))
+        self._apply_engine()
         self.token_label.setText(tr("nn_token_section"))
         self.token_hint.setText(tr("nn_token_hint", diarization.token_file_path()))
         self.token_edit.setPlaceholderText(tr("nn_token_placeholder"))

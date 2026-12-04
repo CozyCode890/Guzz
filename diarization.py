@@ -190,6 +190,20 @@ def _native_missing_error() -> str | None:
     return None
 
 
+def native_status(cfg=None) -> list[tuple[str, bool, str]]:
+    """Tung thanh phan cua engine native de hien len giao dien: [(ten, co san, duong dan)].
+    Ten la "module", "onnxruntime", "segmentation", "embedding" (theo thu tu do)."""
+    try:
+        native = _import_native()
+        module = (True, getattr(native, "__file__", None) or "guzz_native")
+    except Exception as e:  # ImportError, hoac OSError khi Windows khong nap duoc DLL
+        module = (False, f"guzz_native ({e})")
+    status = [("module", *module)]
+    for name, path in zip(("onnxruntime", "segmentation", "embedding"), _native_files()):
+        status.append((name, os.path.isfile(path), path))
+    return status
+
+
 def missing_python_error(cfg) -> str | None:
     if is_native(cfg):
         return _native_missing_error()

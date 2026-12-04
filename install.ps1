@@ -20,6 +20,7 @@
 #  Tuy chon:
 #      -Diarization      cai them runtime nhan dien nguoi noi (torch, vai GB)
 #      -DiarizationOnly  chi cai runtime nhan dien nguoi noi
+#      -NativeOnly       chi cai runtime tach nguoi noi native (nut Cai dat cua app goi, app dang mo van chay)
 #      -Cpu              torch ban CPU (may khong co GPU NVIDIA)
 #      -CudaTag cu128    chon ban CUDA cua torch (mac dinh: cu126, loi thi thu cu128)
 #      -NoShortcut       khong tao shortcut o Desktop / Start Menu
@@ -30,6 +31,7 @@
 param(
     [Alias("NguoiNoi")][switch]$Diarization,
     [Alias("ChiNguoiNoi")][switch]$DiarizationOnly,
+    [switch]$NativeOnly,
     [switch]$Cpu,
     [string]$CudaTag = "",
     [Alias("KhongShortcut")][switch]$NoShortcut,
@@ -316,7 +318,12 @@ function New-Shortcuts {
 # ---------------------------------------------------------------------------
 $Uv = Get-Uv
 
-if (-not $DiarizationOnly) {
+if ($NativeOnly) {
+    # Khong dung runtime\python: app dang mo giu file trong do.
+    Write-Info "==== Runtime tach nguoi noi native ====" "Green"
+    Install-NativeModule
+    Install-NativeDiarization
+} elseif (-not $DiarizationOnly) {
     Write-Info "==== Runtime cua app ====" "Green"
     $py = New-StandalonePython $PyApp -ReplaceEmbedded
     Install-AppPackages $py

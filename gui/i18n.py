@@ -359,13 +359,14 @@ _TABLE = {
     "nn_mode_gemini": ("Gemini tự động nhận diện", "Gemini native diarization"),
     "nn_mode_hybrid": ("Kết hợp (pyannote + Gemini)", "Hybrid (pyannote + Gemini)"),
     "nn_mode_pyannote_desc": (
-        "pyannote phân tích giọng nói ngay trên máy để lập sơ đồ người nói thống nhất cho cả buổi ghi âm. Mỗi đoạn "
-        "được gửi cho model đa năng (ví dụ gemini-3.8-flash) kèm sơ đồ người nói, để bản chép lời ghi rõ ai đang nói. "
-        "Tên người nói đồng nhất từ đầu đến cuối và vẫn dùng được từ vựng chuyên ngành. Cần cài môi trường pyannote "
-        "(torch).",
-        "pyannote runs locally to map speakers across the entire session. Each chunk is sent to a general model (e.g. "
-        "gemini-3.8-flash) together with the speaker map, so the transcript names who is talking. Speaker names stay "
-        "consistent throughout and domain vocabulary still works. Requires the pyannote runtime (torch).",
+        "Bộ máy nhận diện (native hoặc pyannote) phân tích giọng nói ngay trên máy để lập sơ đồ người nói thống nhất "
+        "cho cả buổi ghi âm. Mỗi đoạn được gửi cho model đa năng (ví dụ gemini-3.8-flash) kèm sơ đồ người nói, để bản "
+        "chép lời ghi rõ ai đang nói. Tên người nói đồng nhất từ đầu đến cuối và vẫn dùng được từ vựng chuyên ngành. "
+        "Chọn và cài bộ máy ở mục Bộ máy nhận diện bên dưới.",
+        "The diarization engine (native or pyannote) runs locally to map speakers across the entire session. Each "
+        "chunk is sent to a general model (e.g. gemini-3.8-flash) together with the speaker map, so the transcript "
+        "names who is talking. Speaker names stay consistent throughout and domain vocabulary still works. Choose and "
+        "set up the engine in the Diarization engine section below.",
     ),
     "nn_mode_gemini_desc": (
         "gemini-3.5-transcribe tự phân biệt người nói, không phải cài thêm gì. Hạn chế theo tài liệu của Google: tên "
@@ -378,21 +379,48 @@ _TABLE = {
         "verbatim, and custom vocabulary is ignored.",
     ),
     "nn_mode_hybrid_desc": (
-        "gemini-3.5-transcribe trả về mốc thời gian của từng từ, pyannote cho biết lượt nói của cả buổi, app ghép hai "
-        "thứ đó ngay trên máy bằng thuật toán của LecturerCleaner. Tên người nói thống nhất cả buổi và chính xác tới "
-        "từng từ; bù lại bắt buộc chép nguyên văn và không dùng được từ vựng chuyên ngành. Cần cài môi trường "
-        "pyannote.",
-        "gemini-3.5-transcribe returns per-word timestamps, pyannote supplies speaker turns for the whole session, "
-        "and the app merges the two locally with LecturerCleaner's algorithm. Names stay consistent across the "
-        "session, down to the word; in exchange the output is always verbatim and custom vocabulary is ignored. "
-        "Requires the pyannote runtime.",
+        "gemini-3.5-transcribe trả về mốc thời gian của từng từ, bộ máy nhận diện trên máy cho biết lượt nói của cả "
+        "buổi, app ghép hai thứ đó ngay trên máy bằng thuật toán của LecturerCleaner. Tên người nói thống nhất cả buổi "
+        "và chính xác tới từng từ; bù lại bắt buộc chép nguyên văn và không dùng được từ vựng chuyên ngành. Cần bộ máy "
+        "nhận diện đã sẵn sàng (mục bên dưới).",
+        "gemini-3.5-transcribe returns per-word timestamps, the local diarization engine supplies speaker turns for "
+        "the whole session, and the app merges the two locally with LecturerCleaner's algorithm. Names stay "
+        "consistent across the session, down to the word; in exchange the output is always verbatim and custom "
+        "vocabulary is ignored. Requires a ready diarization engine (section below).",
     ),
     "nn_req_gemini": ("Sẵn sàng — không cần cài thêm runtime. Model: {0}",
                       "Ready — no extra runtime needed. Model: {0}"),
     "nn_req_ready": ("Sẵn sàng. Model Google: {0}", "Ready. Google model: {0}"),
-    "nn_req_missing": ("Chưa sẵn sàng: xem mục Môi trường pyannote bên dưới. Model Google: {0}",
-                       "Not ready: see the pyannote environment section below. Google model: {0}"),
-    "nn_section_env": ("Môi trường pyannote", "pyannote environment"),
+    "nn_req_missing": ("Chưa sẵn sàng: xem mục Bộ máy nhận diện bên dưới. Model Google: {0}",
+                       "Not ready: see the Diarization engine section below. Google model: {0}"),
+    "nn_section_env": ("Bộ máy nhận diện", "Diarization engine"),
+    "nn_engine": ("Bộ máy tách người nói", "Diarization engine"),
+    "nn_engine_native": ("Native (nhẹ, không cần token, khuyên dùng)",
+                         "Native (lightweight, no token needed, recommended)"),
+    "nn_engine_pyannote": ("pyannote (runtime torch, cần Hugging Face token)",
+                           "pyannote (torch runtime, needs a Hugging Face token)"),
+    "nn_engine_hint": (
+        "Native chạy ngay trong app bằng ONNX, dùng GPU qua DirectML nếu có, không cần mạng hay token. pyannote chạy "
+        "trong runtime torch riêng (vài GB) và cần token Hugging Face để tải model.",
+        "Native runs inside the app with ONNX, uses the GPU through DirectML when available, and needs no internet or "
+        "token. pyannote runs in its own torch runtime (several GB) and needs a Hugging Face token to download the "
+        "model.",
+    ),
+    "nn_env_native_hint": (
+        "Lần đầu dùng: nếu còn thiếu tệp nào bên dưới thì bấm Cài đặt runtime, rồi bấm Kiểm tra môi trường.",
+        "First time: if any file below is missing, click Install runtime, then click Check environment.",
+    ),
+    "nn_env_native_module": ("Module guzz_native: {0}", "guzz_native module: {0}"),
+    "nn_env_native_ort": ("onnxruntime.dll: {0}", "onnxruntime.dll: {0}"),
+    "nn_env_native_seg": ("Model segmentation: {0}", "Segmentation model: {0}"),
+    "nn_env_native_emb": ("Model giọng nói CAM++: {0}", "CAM++ voice model: {0}"),
+    "nn_cluster_threshold": ("Ngưỡng gộp giọng", "Voice clustering threshold"),
+    "nn_cluster_threshold_hint": (
+        "Thấp hơn thì tách ra nhiều người hơn, cao hơn thì gộp các giọng giống nhau lại thành một người. Mức {0} đã "
+        "được đo trên 32 bài giảng.",
+        "Lower splits into more speakers, higher merges similar voices into one speaker. {0} was measured on 32 "
+        "lectures.",
+    ),
     "nn_env_hint": (
         "pyannote cần torch (vài GB) nên chạy trong một runtime riêng, không cài chung vào Python của app. Lần đầu "
         "dùng: bấm Cài đặt runtime, đồng ý điều khoản model trên Hugging Face, dán token rồi bấm Kiểm tra môi trường.",
@@ -406,10 +434,12 @@ _TABLE = {
     "nn_btn_check": ("Kiểm tra môi trường", "Check environment"),
     "nn_btn_install": ("Cài đặt runtime", "Install runtime"),
     "nn_btn_open_models": ("Mở thư mục model", "Open model folder"),
-    "nn_checking": ("Đang nạp model (lần đầu có thể phải tải về, mất vài phút)...",
-                    "Loading the model (the first run may download it, a few minutes)..."),
+    "nn_checking": ("Đang nạp model (với pyannote, lần đầu có thể phải tải về, mất vài phút)...",
+                    "Loading the model (with pyannote the first run may download it, a few minutes)..."),
     "nn_check_ok": ("Sẵn sàng: thiết bị {0} ({1}), torch {2}, pyannote {3}.",
                     "Ready: device {0} ({1}), torch {2}, pyannote {3}."),
+    "nn_check_ok_native": ("Sẵn sàng: thiết bị {0} ({1}), ONNX Runtime {2}.",
+                           "Ready: device {0} ({1}), ONNX Runtime {2}."),
     "nn_check_ok_short": ("Môi trường phân biệt người nói đã sẵn sàng.",
                           "The speaker recognition environment is ready."),
     "nn_check_fail": ("Môi trường chưa sẵn sàng", "Environment not ready"),
@@ -420,6 +450,14 @@ _TABLE = {
         "A PowerShell window will download Python, torch and pyannote.audio into a separate runtime (about "
         "3-5 GB for the GPU build). Machines without an NVIDIA GPU get the CPU build. The app stays usable while it "
         "installs.",
+    ),
+    "nn_install_native_title": ("Cài bộ máy nhận diện native", "Install the native diarization engine"),
+    "nn_install_native_body": (
+        "Một cửa sổ PowerShell sẽ cài module guzz_native, onnxruntime.dll và hai model ONNX (segmentation và CAM++) "
+        "vào runtime của app. Không cần torch hay token Hugging Face. Trong lúc cài, app vẫn dùng được bình thường.",
+        "A PowerShell window will install the guzz_native module, onnxruntime.dll and the two ONNX models "
+        "(segmentation and CAM++) into the app runtime. No torch or Hugging Face token is needed. The app stays usable "
+        "while it installs.",
     ),
     "nn_install_yes": ("Cài đặt", "Install"),
     "nn_install_started": ("Đã mở cửa sổ cài đặt. Cài xong thì bấm Kiểm tra môi trường.",
@@ -451,7 +489,8 @@ _TABLE = {
                         "Turn this on for machines without internet; the model must be downloaded beforehand."),
     "nn_device": ("Thiết bị", "Device"),
     "nn_device_auto": ("Tự động (dùng GPU nếu có)", "Automatic (GPU if available)"),
-    "nn_device_cuda": ("GPU NVIDIA (CUDA)", "NVIDIA GPU (CUDA)"),
+    "nn_device_cuda": ("GPU (native: DirectML, pyannote: NVIDIA CUDA)",
+                       "GPU (native: DirectML, pyannote: NVIDIA CUDA)"),
     "nn_device_cpu": ("CPU (chậm hơn nhiều)", "CPU (much slower)"),
     "nn_num_speakers": ("Số người nói chính xác (0 = để tự đoán)", "Exact number of speakers (0 = estimate)"),
     "nn_min_speakers": ("Ít nhất (0 = không giới hạn)", "At least (0 = no limit)"),
@@ -463,11 +502,12 @@ _TABLE = {
     "nn_section_smooth": ("Tối ưu hoá lượt nói", "Speaker turn smoothing & merging"),
     "nn_smooth": ("Tự động ghép nối các lượt nói ngắt quãng", "Merge broken speech turns"),
     "nn_smooth_hint": (
-        "pyannote hay tách giọng người nói chính thành hai người khác nhau khi họ lúc gần lúc xa micro. Quy tắc 1 trả "
-        "mảnh ngắn bị kẹp giữa cùng một người về lại người đó; quy tắc 2 trả lượt của người phụ nói quá ít quanh đó "
-        "về người nói chính. Đổi lại, một câu hỏi rất ngắn đứng lẻ loi có thể bị gộp vào người nói chính — thấy mất "
-        "câu hỏi thì tắt đi.",
-        "pyannote often splits the main speaker into two people when they move closer to or further from the mic. "
+        "Bộ máy nhận diện hay tách giọng người nói chính thành hai người khác nhau khi họ lúc gần lúc xa micro. Quy "
+        "tắc 1 trả mảnh ngắn bị kẹp giữa cùng một người về lại người đó; quy tắc 2 trả lượt của người phụ nói quá ít "
+        "quanh đó về người nói chính. Đổi lại, một câu hỏi rất ngắn đứng lẻ loi có thể bị gộp vào người nói chính — "
+        "thấy mất câu hỏi thì tắt đi.",
+        "The diarization engine often splits the main speaker into two people when they move closer to or further "
+        "from the mic. "
         "Rule 1 gives short pieces sandwiched by the same speaker back to that speaker; rule 2 gives turns of a "
         "secondary speaker who says very little nearby back to the main speaker. In exchange, a very short isolated "
         "question may be merged into the main speaker — turn this off if questions go missing.",
