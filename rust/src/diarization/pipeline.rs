@@ -2,8 +2,8 @@
 //!
 //! Runs `pyannote/segmentation-3.0` + `3dspeaker/campplus_zh_en_advanced` on DirectML / CUDA / CPU:
 //! - Dynamically loads `onnxruntime.dll` (and `DirectML.dll`) from `runtime/diarization`.
-//! - Builds ONNX sessions per run and drops them right after the embedding step (no session kept between files: their
-//!   ORT memory would stay resident).
+//! - Builds ONNX sessions per run; drops the segmentation sessions right after segmentation and the embedding sessions
+//!   right after the embedding step (no session kept between files: their ORT arena memory would stay resident).
 //! - Batches 10s sliding windows (`[32, 1, 160000]`) for high-throughput GPU segmentation.
 //! - Extracts clean single-speaker audio per `(chunk, local_speaker)`, computes 80-dim Kaldi Fbank in parallel via Rayon,
 //!   and runs bucket-batched CAM++ inference (`[B, T_bucket, 80]`) on GPU or multi-session Rayon workers on CPU.
@@ -328,13 +328,15 @@ fn build_single_session(
                 .with_intra_threads(intra_threads.max(1))
                 .unwrap_or_else(|e| e.recover());
             builder = builder.with_inter_threads(1).unwrap_or_else(|e| e.recover());
-            // Tắt arena CPU: bộ cấp phát BFC của ORT nới theo luỹ thừa 2 và không trả lại hệ điều hành, mỗi session giữ
-            // hàng trăm MB. Tắt memory pattern: ORT lưu kế hoạch bộ nhớ theo từng hình dạng đầu vào, mà CAM++ nhận độ
-            // dài khác nhau mỗi lần. Kết quả không đổi, chậm hơn ~5%.
+            // Giữ arena CPU: tắt thì mỗi lần chạy xin / trả lại từng khối lớn, tách giọng chậm 2–3 lần trên Android (đo
+            // trên máy ảo). Vùng nhớ arena giữ đến khi thả session, nên session segmentation được thả ngay sau bước của
+            // nó, và mọi session thả sau bước embedding. Tắt memory pattern: ORT lưu kế hoạch bộ nhớ theo từng hình dạng
+            // đầu vào, mà CAM++ nhận độ dài khác nhau mỗi lần (có arena mà bật pattern thì đỉnh RAM cao hơn ~700 MB, không
+            // nhanh hơn). Kết quả không đổi.
             ep::CPU::default()
-                .with_arena_allocator(false)
+                .with_arena_allocator(true)
                 .register(&mut builder)
-                .map_err(|e| format!("Không tắt được arena CPU: {e}"))?;
+                .map_err(|e| format!("Không cấu hình được CPU EP: {e}"))?;
             builder = builder.with_memory_pattern(false).unwrap_or_else(|e| e.recover());
         }
     }
@@ -1101,6 +1103,9 @@ where
         }
     }
 
+    // Xong segmentation: thả session của nó (cả vùng nhớ ORT đã nới trong lúc chạy) trước bước embedding.
+    drop(seg_sessions);
+
     // -------------------------------------------------------------------------
     // 2. Frame-Level Instantaneous Speaker Counting (`speaker_count`)
     // -------------------------------------------------------------------------
@@ -1303,7 +1308,6 @@ where
     }
 
     // Hết việc cho ONNX: thả session trước bước gom cụm.
-    drop(seg_sessions);
     drop(emb_sessions);
 
     // -------------------------------------------------------------------------
