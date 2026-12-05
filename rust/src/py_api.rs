@@ -2,6 +2,7 @@
 //! mảng NumPy <-> `Vec` / slice rồi gọi hàm lõi thuần Rust (`*_core` trong `dsp`, `diarization`); phần tính nặng chạy
 //! trong `py.detach` (nhả GIL) như bản cũ. Tên hàm, tham số, mặc định, loại lỗi Python và hình dạng kết quả giữ như
 //! bản cũ; riêng `reduce_noise` trả float32 (bản cũ float64, giá trị như nhau sau `np.ascontiguousarray(y, float32)`).
+//! Các hàm nhận mảng mẫu chỉ nhận mảng 1 chiều (mono), mảng nhiều chiều ném `ValueError` (xem [require_1d]).
 
 use crate::diarization::pipeline::{self, DiarizeParams, PipelineError, recluster_from_cache_file};
 use crate::diarization::{build_params, check_diarization_env_core, diarize_samples_core, fbank};
@@ -31,6 +32,19 @@ fn dsp_err(msg: String) -> PyErr {
         "float division by zero" | "division by zero" => PyZeroDivisionError::new_err(msg),
         _ => PyValueError::new_err(msg),
     }
+}
+
+/// Các hàm DSP / tách người nói chỉ nhận mảng mono 1 chiều: mảng nhiều chiều mà làm phẳng thì sẽ trộn các kênh vào
+/// nhau, nên ném `ValueError` thay cho làm phẳng âm thầm. Mảng 1 chiều không liền mạch (có stride) vẫn nhận.
+fn require_1d(y: &PyReadonlyArrayDyn<'_, f32>, func: &str) -> PyResult<()> {
+    let ndim = y.as_array().ndim();
+    if ndim != 1 {
+        return Err(PyValueError::new_err(format!(
+            "{func}: cần mảng mono 1 chiều, nhận mảng {ndim} chiều (shape {:?})",
+            y.as_array().shape()
+        )));
+    }
+    Ok(())
 }
 
 /// Mẫu của mảng đầu vào, mượn thẳng khi liền mạch, không thì chép theo thứ tự logic (như bản cũ).
@@ -98,6 +112,7 @@ pub(crate) fn bandpass_filter<'py>(
     high: i64,
     order: i64,
 ) -> PyResult<Py<PyArrayDyn<f32>>> {
+    require_1d(&y, "bandpass_filter")?;
     let (mut out, shape) = copy_samples(&y);
     py.detach(|| bandpass_filter_core(&mut out, sr, low, high, order))
         .map_err(dsp_err)?;
@@ -138,10 +153,11 @@ pub(crate) fn level_loudness<'py>(
     // Các đường hàm lõi bỏ qua thì bản cũ trả lại chính mảng đầu vào: tắt (window_sec None / <= 0), quá ngắn (< 4 khối
     // 50 ms như LEVEL_BLOCK_MS của hàm lõi), không khối nào "có tiếng" (đường bao NaN / vô cực). Đã nhân hệ số thì luôn
     // là mảng mới, kể cả khi ra đúng như cũ (im lặng tuyệt đối, mức to đều).
+    let ro = y.readonly();
+    require_1d(&ro, "level_loudness")?;
     if window_sec.is_none_or(|ws| ws <= 0.0) {
         return Ok(y.clone().unbind());
     }
-    let ro = y.readonly();
     let (mut out, shape) = copy_samples(&ro);
     py.detach(|| level_loudness_core(&mut out, sr, window_sec))
         .map_err(dsp_err)?;
@@ -154,7 +170,7 @@ pub(crate) fn level_loudness<'py>(
     to_pyarray(py, out, &shape)
 }
 
-/// Bản cũ nhận cả mảng 2-D (kênh × mẫu): khử ồn từng kênh bằng hàm lõi (mono).
+/// Nhận cả mảng 2-D (kênh × mẫu) như noisereduce của bản Python: khử ồn từng kênh bằng hàm lõi (mono).
 #[pyfunction]
 #[pyo3(signature = (y, sr, noise_sample_sec = 2.0, prop_decrease = 0.85))]
 pub(crate) fn reduce_noise<'py>(
@@ -205,7 +221,10 @@ pub(crate) fn suppress_transients<'py>(
     sr: i64,
     threshold_db: Option<f64>,
 ) -> PyResult<(Py<PyArrayDyn<f32>>, Vec<(f64, f64, f64, f64)>)> {
-    let (mut out, shape) = copy_samples(&y.readonly());
+    let ro = y.readonly();
+    require_1d(&ro, "suppress_transients")?;
+    let (mut out, shape) = copy_samples(&ro);
+    drop(ro);
     let regions = py
         .detach(|| suppress_transients_core(&mut out, sr, threshold_db))
         .map_err(dsp_err)?;
@@ -227,7 +246,10 @@ pub(crate) fn trim_silence<'py>(
     min_silence_len: i64,
     keep_silence: i64,
 ) -> PyResult<(Py<PyArrayDyn<f32>>, Vec<Vec<i64>>)> {
-    let (mut samples, _) = copy_samples(&y.readonly());
+    let ro = y.readonly();
+    require_1d(&ro, "trim_silence")?;
+    let (mut samples, _) = copy_samples(&ro);
+    drop(ro);
     let n = samples.len() as i64;
     let kept = py
         .detach(|| trim_silence_core(&mut samples, sr, silence_thresh_offset, min_silence_len, keep_silence))
@@ -249,6 +271,7 @@ pub(crate) fn find_split_points(
     search_seconds: f64,
     min_last_chunk_seconds: f64,
 ) -> PyResult<Vec<i64>> {
+    require_1d(&y, "find_split_points")?;
     let samples = borrow_samples(&y);
     py.detach(|| find_split_points_core(&samples, sr, chunk_minutes, search_seconds, min_last_chunk_seconds))
         .map_err(dsp_err)
@@ -332,6 +355,7 @@ pub(crate) fn diarize_samples(
     should_stop: Option<Py<PyAny>>,
     on_progress: Option<Py<PyAny>>,
 ) -> PyResult<String> {
+    require_1d(&samples, "diarize_samples")?;
     let audio = borrow_samples(&samples);
     let params = build_params(
         runtime_dir,

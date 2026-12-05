@@ -108,29 +108,50 @@ impl std::fmt::Display for PipelineError {
     }
 }
 
+/// Nạp sẵn các DLL của `runtime_dir` theo đường dẫn đầy đủ trước `ort::init_from`.
+///
+/// Không dùng `SetDllDirectoryW` hay chèn vào PATH: cả hai đổi đường tìm DLL của cả tiến trình và (PATH) truyền sang
+/// tiến trình con (worker pyannote, ffmpeg), khiến chúng hoặc DLL nạp sau có thể nạp nhầm onnxruntime.dll / DirectML.dll.
+/// Ở đây mỗi DLL được nạp bằng `LoadLibraryExW(.., LOAD_WITH_ALTERED_SEARCH_PATH)`: phụ thuộc của nó được tìm trong
+/// chính thư mục chứa nó; khi onnxruntime.dll import theo tên, trình nạp dùng module đã nạp. Handle giữ suốt đời tiến
+/// trình (không FreeLibrary).
 #[cfg(windows)]
-fn add_dll_search_dir(dir: &Path) {
+fn preload_runtime_dlls(dir: &Path) -> Result<(), String> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn SetDllDirectoryW(lpPathName: *const u16) -> i32;
+        fn LoadLibraryExW(lpLibFileName: *const u16, hFile: *mut core::ffi::c_void, dwFlags: u32)
+        -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
     }
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
     use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    unsafe {
-        let _ = SetDllDirectoryW(wide.as_ptr());
-    }
-    if let Ok(cur_path) = std::env::var("PATH") {
-        let dir_str = dir.to_string_lossy();
-        if !cur_path.split(';').any(|p| p.eq_ignore_ascii_case(&dir_str)) {
-            unsafe {
-                std::env::set_var("PATH", format!("{dir_str};{cur_path}"));
+    // Phụ thuộc trước, onnxruntime.dll sau cùng (bắt buộc có; hai cái kia có thì nạp).
+    for (name, required) in [
+        ("DirectML.dll", false),
+        ("onnxruntime_providers_shared.dll", false),
+        (ORT_LIB, true),
+    ] {
+        let path = dir.join(name);
+        if !path.is_file() {
+            if required {
+                return Err(format!("Không tìm thấy {}", path.display()));
             }
+            continue;
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+        if handle.is_null() {
+            let code = unsafe { GetLastError() };
+            return Err(format!("Không nạp được {} (mã lỗi Windows {code})", path.display()));
         }
     }
+    Ok(())
 }
 
 #[cfg(not(windows))]
-fn add_dll_search_dir(_dir: &Path) {}
+fn preload_runtime_dlls(_dir: &Path) -> Result<(), String> {
+    Ok(())
+}
 
 /// Query primary hardware GPU name via DXGI on Windows (zero subprocess overhead).
 #[cfg(windows)]
@@ -237,7 +258,10 @@ pub fn detect_gpu_name() -> Option<String> {
     None
 }
 
-static ORT_ENV: OnceLock<Result<(Environment, PathBuf), String>> = OnceLock::new();
+/// Chỉ nhớ môi trường ORT khi khởi tạo thành công; lần nạp hỏng không bị nhớ, lần gọi sau thử lại.
+static ORT_ENV: OnceLock<(Environment, PathBuf)> = OnceLock::new();
+/// Tuần tự hoá các lần khởi tạo ORT (chỉ một luồng thử nạp tại một thời điểm).
+static ORT_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(windows)]
 const ORT_LIB: &str = "onnxruntime.dll";
@@ -245,6 +269,9 @@ const ORT_LIB: &str = "onnxruntime.dll";
 const ORT_LIB: &str = "libonnxruntime.so";
 
 pub(crate) fn get_ort_env(runtime_dir: &Path) -> Result<&'static Environment, PipelineError> {
+    if let Some((env, _)) = ORT_ENV.get() {
+        return Ok(env);
+    }
     let mut dll_path = runtime_dir.join(ORT_LIB);
     // Android: libonnxruntime.so của AAR sherpa-onnx nằm trong APK; thư mục lib của app có thì dùng, không thì để trình
     // nạp tìm theo tên.
@@ -256,20 +283,20 @@ pub(crate) fn get_ort_env(runtime_dir: &Path) -> Result<&'static Environment, Pi
             dll_path.display()
         )));
     }
-    add_dll_search_dir(runtime_dir);
-    let res = ORT_ENV.get_or_init(|| {
-        let builder = ort::init_from(&dll_path).map_err(|e| format!("Không nạp được onnxruntime.dll: {e}"))?;
-        let env = builder
-            .with_name("guzz-diarization")
-            .build()
-            .map_err(|e| format!("Không khởi tạo được môi trường ONNX Runtime: {e}"))?;
-        env.set_log_level(ort::logging::LogLevel::Error);
-        Ok((env, dll_path))
-    });
-    match res {
-        Ok((env, _)) => Ok(env),
-        Err(msg) => Err(PipelineError::Env(msg.clone())),
+    let _init_guard = ORT_INIT_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((env, _)) = ORT_ENV.get() {
+        return Ok(env);
     }
+    preload_runtime_dlls(runtime_dir).map_err(PipelineError::Env)?;
+    let builder = ort::init_from(&dll_path)
+        .map_err(|e| PipelineError::Env(format!("Không nạp được onnxruntime.dll: {e}")))?;
+    let env = builder
+        .with_name("guzz-diarization")
+        .build()
+        .map_err(|e| PipelineError::Env(format!("Không khởi tạo được môi trường ONNX Runtime: {e}")))?;
+    env.set_log_level(ort::logging::LogLevel::Error);
+    let (env, _) = ORT_ENV.get_or_init(|| (env, dll_path));
+    Ok(env)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -387,8 +414,7 @@ fn build_sessions(
     };
 
     let build_cpu_pool = |model: &Path| -> Result<Vec<Session>, String> {
-        let n_workers = (total_threads / 4).clamp(1, 4);
-        let intra = (total_threads / n_workers).max(1);
+        let (n_workers, intra) = cpu_pool_shape(total_threads);
         let mut pool = Vec::with_capacity(n_workers);
         for _ in 0..n_workers {
             pool.push(build_single_session(env, model, ActiveBackend::Cpu, intra)?);
@@ -453,6 +479,52 @@ fn build_sessions(
     }
 
     Err(PipelineError::Env(last_err))
+}
+
+/// (số session, số luồng intra mỗi session) cho một model trên CPU: `threads / 4` session (1..=4).
+fn cpu_pool_shape(total_threads: usize) -> (usize, usize) {
+    let total_threads = total_threads.max(1);
+    let n_workers = (total_threads / 4).clamp(1, 4);
+    (n_workers, (total_threads / n_workers).max(1))
+}
+
+/// Khung toàn cục của khung 0 trong cửa sổ `c`: `rint(c * step / RF_SHIFT)` (làm tròn nửa về số chẵn như `np.rint`
+/// trong pyannote), khung `f` của cửa sổ ứng với khung toàn cục `chunk_frame_offset(c, step) + f`.
+#[inline]
+fn chunk_frame_offset(c: usize, step_samples: usize) -> usize {
+    let num = c * step_samples;
+    let q = num / RF_SHIFT;
+    let twice_rem = 2 * (num % RF_SHIFT);
+    if twice_rem > RF_SHIFT || (twice_rem == RF_SHIFT && q % 2 == 1) {
+        q + 1
+    } else {
+        q
+    }
+}
+
+/// Khung có người nói khi `rint(count_sum / count_hits) >= 1`; `np.rint(0.5) = 0` nên trung bình đúng 0,5 là im lặng,
+/// tức điều kiện là trung bình > 0,5 (so bằng số nguyên, không qua số thực).
+#[inline]
+fn frame_has_speech(count_sum: u32, count_hits: u16) -> bool {
+    count_hits > 0 && 2 * (count_sum as u64) > count_hits as u64
+}
+
+/// Đếm số người nói theo khung toàn cục (trung bình trên các cửa sổ phủ khung đó) và trả khung nào có người nói.
+fn frame_speech_activity(seg_binary: &[[[u8; 3]; SEG_FRAMES]], step_samples: usize, total_frames: usize) -> Vec<bool> {
+    let mut count_sum = vec![0u32; total_frames];
+    let mut count_hits = vec![0u16; total_frames];
+    for (c, chunk_seg) in seg_binary.iter().enumerate() {
+        let base = chunk_frame_offset(c, step_samples);
+        for (f, frame) in chunk_seg.iter().enumerate() {
+            let gf = base + f;
+            if gf >= total_frames {
+                break;
+            }
+            count_sum[gf] += (frame[0] + frame[1] + frame[2]) as u32;
+            count_hits[gf] += 1;
+        }
+    }
+    (0..total_frames).map(|gf| frame_has_speech(count_sum[gf], count_hits[gf])).collect()
 }
 
 #[derive(Serialize)]
@@ -741,31 +813,8 @@ where
 {
     let duration_sec = (feat.total_samples as f64) / (SAMPLE_RATE as f64);
     let total_frames = feat.total_samples.saturating_sub(RF_SIZE) / RF_SHIFT + 1;
-    let mut count_sum = vec![0u32; total_frames];
-    let mut count_hits = vec![0u16; total_frames];
-
-    for (c, chunk_seg) in feat.seg_binary.iter().enumerate() {
-        let base_sample = c * feat.step_samples;
-        for (f, frame) in chunk_seg.iter().enumerate() {
-            let gf = (base_sample + f * RF_SHIFT) / RF_SHIFT;
-            if gf < total_frames {
-                count_sum[gf] += (frame[0] + frame[1] + frame[2]) as u32;
-                count_hits[gf] += 1;
-            }
-        }
-    }
-
-    let mut any_speech = false;
-    let mut speech_active = vec![false; total_frames];
-    for gf in 0..total_frames {
-        if count_hits[gf] > 0 {
-            let avg = (count_sum[gf] as f32) / (count_hits[gf] as f32);
-            if avg.round() as u8 >= 1 {
-                speech_active[gf] = true;
-                any_speech = true;
-            }
-        }
-    }
+    let speech_active = frame_speech_activity(&feat.seg_binary, feat.step_samples, total_frames);
+    let any_speech = speech_active.iter().any(|&a| a);
 
     if !any_speech {
         return Ok(DiarizationOutput {
@@ -792,10 +841,10 @@ where
     let mut activations = vec![0u16; total_frames * k_stride];
 
     for (c, chunk_seg) in feat.seg_binary.iter().enumerate() {
-        let base_sample = c * feat.step_samples;
+        let base_frame = chunk_frame_offset(c, feat.step_samples);
         let cl = hard_clusters[c];
         for (f, frame) in chunk_seg.iter().enumerate() {
-            let gf = (base_sample + f * RF_SHIFT) / RF_SHIFT;
+            let gf = base_frame + f;
             if gf >= total_frames {
                 break;
             }
@@ -1110,33 +1159,7 @@ where
     // 2. Frame-Level Instantaneous Speaker Counting (`speaker_count`)
     // -------------------------------------------------------------------------
     let total_frames = samples.len().saturating_sub(RF_SIZE) / RF_SHIFT + 1;
-    let mut count_sum = vec![0u32; total_frames];
-    let mut count_hits = vec![0u16; total_frames];
-
-    for (c, chunk_seg) in seg_binary.iter().enumerate() {
-        let base_sample = c * step_samples;
-        for (f, frame) in chunk_seg.iter().enumerate() {
-            let center_sample = base_sample + f * RF_SHIFT;
-            let gf = center_sample / RF_SHIFT;
-            if gf < total_frames {
-                let active_spks = (frame[0] + frame[1] + frame[2]) as u32;
-                count_sum[gf] += active_spks;
-                count_hits[gf] += 1;
-            }
-        }
-    }
-
-    let mut any_speech = false;
-    let mut speech_active = vec![false; total_frames];
-    for gf in 0..total_frames {
-        if count_hits[gf] > 0 {
-            let avg = (count_sum[gf] as f32) / (count_hits[gf] as f32);
-            if avg.round() as u8 >= 1 {
-                speech_active[gf] = true;
-                any_speech = true;
-            }
-        }
-    }
+    let any_speech = frame_speech_activity(&seg_binary, step_samples, total_frames).iter().any(|&a| a);
     control_cb("speaker_counting", 1, 1)?;
 
     if !any_speech {
@@ -1162,8 +1185,9 @@ where
 
     // Tính fbank + embedding theo lô [`slot_window_chunks`] cửa sổ thay vì cả bài một lượt: mỗi cặp (cửa sổ, người nói)
     // giữ ~320 KB fbank, bài 68 phút ~12 nghìn cặp thành vài GB (máy ảo Android 4 GB hết cả RAM lẫn swap). Mỗi cặp tính
-    // độc lập (đường CPU chạy từng cặp, không ghép lô, không đệm) nên embedding không đổi; đường GPU ghép lô trong
-    // từng lô cửa sổ, mỗi cặp vẫn đệm tới bucket theo độ dài của chính nó.
+    // độc lập nên embedding không đổi theo cỡ lô cửa sổ. Trên CPU (1 hay nhiều session) mỗi cặp chạy riêng với đúng số
+    // khung của nó, không ghép lô, không đệm, nên số session không làm đổi đầu vào CAM++. DirectML / CUDA ghép lô trong
+    // từng lô cửa sổ: mỗi cặp đệm lặp khung tới bucket theo độ dài của chính nó (lệch nhẹ mean/std pooling so với CPU).
     let window_chunks = slot_window_chunks();
     let total_slots = num_chunks * 3;
     let mut active_frame_counts = vec![[0u16; 3]; num_chunks];
@@ -1208,8 +1232,9 @@ where
         let total_tasks = tasks.len();
 
         if !tasks.is_empty() {
-            if emb_sessions.len() > 1 {
-                // Multi-session parallel CPU execution (either pure CPU mode or hybrid GPU-seg + parallel CPU-emb)
+            if backend == ActiveBackend::Cpu || emb_sessions.len() > 1 {
+                // CPU: mỗi session chạy từng cặp `[1, num_frames, 80]` đúng độ dài (1 session thì chạy tuần tự), không
+                // đệm lặp khung, nên 1 hay nhiều session cho cùng đầu vào CAM++.
                 let n_workers = emb_sessions.len();
                 let chunk_sz = tasks.len().div_ceil(n_workers);
                 let results: Result<Vec<Vec<(usize, [f32; EMB_DIM])>>, String> = emb_sessions
@@ -1238,6 +1263,7 @@ where
                     }
                 }
             } else {
+                // DirectML / CUDA (1 session GPU): ghép lô theo bucket, đệm lặp khung bằng `tile_fbank_into`.
                 // Sort by frame length so batched items have nearly identical length & fixed DirectML bucket shapes!
                 tasks.sort_by_key(|t| t.num_frames);
                 let emb_batch = params.emb_batch_size.max(1);
@@ -1373,5 +1399,58 @@ mod window_tests {
         let n = whole.1.as_array().map(|a| a.len()).unwrap_or(0);
         println!("cả bài: {} người, {n} đoạn", whole.0);
         assert_eq!(whole, windowed);
+    }
+}
+
+#[cfg(test)]
+mod rounding_tests {
+    use super::*;
+
+    #[test]
+    fn chunk_offset_rounds_half_to_even_like_np_rint() {
+        assert_eq!(chunk_frame_offset(0, 16_000), 0);
+        // 16000 / 270 = 59,26 -> 59 ; 32000 / 270 = 118,52 -> 119 (floor cũ cho 118).
+        assert_eq!(chunk_frame_offset(1, 16_000), 59);
+        assert_eq!(chunk_frame_offset(2, 16_000), 119);
+        // Đúng nửa: 0,5 -> 0 ; 1,5 -> 2 ; 2,5 -> 2.
+        assert_eq!(chunk_frame_offset(1, 135), 0);
+        assert_eq!(chunk_frame_offset(3, 135), 2);
+        assert_eq!(chunk_frame_offset(5, 135), 2);
+        assert_eq!(chunk_frame_offset(2, 135), 1);
+    }
+
+    #[test]
+    fn half_average_count_is_silence() {
+        assert!(!frame_has_speech(0, 0));
+        assert!(!frame_has_speech(0, 3));
+        assert!(!frame_has_speech(1, 2)); // 0,5 -> rint 0
+        assert!(!frame_has_speech(2, 4));
+        assert!(frame_has_speech(2, 3)); // 0,67
+        assert!(frame_has_speech(3, 2)); // 1,5 -> 2
+        assert!(frame_has_speech(1, 1));
+    }
+
+    #[test]
+    fn speech_activity_uses_rint_offset_and_half_is_silence() {
+        let step = 16_000;
+        let total_frames = 700;
+        let mut seg = vec![[[0u8; 3]; SEG_FRAMES]; 3];
+        // Khung toàn cục 100: cửa sổ 0 (khung 100) có 1 người, cửa sổ 1 (khung 41) im -> trung bình 0,5 -> im lặng.
+        seg[0][100] = [1, 0, 0];
+        // Khung 0 của cửa sổ 2 có 2 người: rint(118,52) = 119 -> khung toàn cục 119 có 2/3 > 0,5 -> có người nói.
+        seg[2][0] = [1, 1, 0];
+        let act = frame_speech_activity(&seg, step, total_frames);
+        assert_eq!(act.len(), total_frames);
+        assert!(!act[100], "trung bình 0,5 phải là im lặng");
+        assert!(act[119], "cửa sổ 2 bắt đầu ở khung rint(c*step/RF_SHIFT)");
+        assert!(!act[118], "không phải floor(c*step/RF_SHIFT)");
+        assert_eq!(act.iter().filter(|&&a| a).count(), 1);
+    }
+
+    #[test]
+    fn cpu_pool_shape_follows_thread_count() {
+        assert_eq!(cpu_pool_shape(4), (1, 4));
+        assert_eq!(cpu_pool_shape(8), (2, 4));
+        assert_eq!(cpu_pool_shape(32), (4, 8));
     }
 }

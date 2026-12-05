@@ -118,6 +118,41 @@ class NativeParity(unittest.TestCase):
             # So so dot khac nhau: ban Rust phai trung tung bit.
             np.testing.assert_array_equal(np.load(dst), b)
 
+    def test_reduce_noise_long_digital_silence(self):
+        """~90 s so 0 tuyet doi (tat mic) kep giua hai doan nhieu trang: truoc day 0/0 trong mat na lam ca chunk
+        600k mau thanh NaN."""
+        rng = np.random.default_rng(7)
+        y = (0.05 * rng.standard_normal(110 * SR)).astype(np.float32)
+        y[10 * SR:100 * SR] = 0.0
+        out = self.rs(audio_processing, "reduce_noise")(y, SR, noise_sample_sec=2.0, prop_decrease=0.85)
+        self.assertEqual(out.shape, y.shape)
+        self.assertTrue(np.isfinite(out).all(), "khu on ra NaN/vo cuc")
+        self.assertTrue((out[40 * SR:70 * SR] == 0.0).all(), "doan so 0 phai giu 0")
+
+    def test_rejects_multichannel(self):
+        """Mang nhieu chieu khong duoc lam phang am tham (tron kenh): moi ham DSP nem ValueError."""
+        mod = native.load()
+        y2 = np.zeros((SR, 2), dtype=np.float32)
+        calls = {
+            "bandpass_filter": lambda f: f(y2, SR),
+            # boost_and_normalize, reduce_noise: ban Python nhan mang nhieu chieu, ban Rust cung vay.
+            "level_loudness": lambda f: f(y2, SR),
+            "suppress_transients": lambda f: f(y2, SR),
+            "trim_silence": lambda f: f(y2, SR),
+            "find_split_points": lambda f: f(y2, SR),
+            "diarize_samples": lambda f: f(y2, "khong_co_runtime", "seg.onnx", "emb.onnx"),
+        }
+        for name, call in calls.items():
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError) as ctx:
+                    call(getattr(mod, name))
+                self.assertIn("2 chiều", str(ctx.exception), "thong diep phai ghi so chieu nhan duoc")
+        # Mang 1 chieu khong lien tuc (stride) van nhan, ket qua nhu ban lien tuc.
+        y1 = self.y[:4 * SR]
+        strided = np.repeat(y1, 2)[::2]
+        self.assertFalse(strided.flags.c_contiguous)
+        np.testing.assert_array_equal(mod.bandpass_filter(strided, SR), mod.bandpass_filter(y1.copy(), SR))
+
     def test_level_loudness(self):
         a, b = self.run_both(audio_processing, "level_loudness", SR, window_sec=3.0)
         np.testing.assert_allclose(b, a, rtol=0, atol=ATOL_F32)

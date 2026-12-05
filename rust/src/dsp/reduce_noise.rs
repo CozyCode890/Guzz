@@ -184,9 +184,20 @@ fn gate_row(row: &mut [f64], sm: &mut [f64], b: f64) {
             sm[t] = b * sm[t] - a1 * sm[t + 1];
         }
         for t in 0..n_stft {
-            let mult = (row[t] - sm[t]) / sm[t];
+            let mult = gate_mult(row[t], sm[t]);
             row[t] = 1.0 / (1.0 + (-(mult - 2.0) * 10.0).exp());
         }
+    }
+}
+
+/// `(x - s) / s` như bản gốc; riêng `s <= 0` (đoạn số 0 tuyệt đối đủ dài để đường làm mượt về đúng 0) trả 0 thay cho
+/// 0/0 = NaN, vì một NaN trong mặt nạ làm cả chunk thành NaN. Mọi trường hợp khác (kể cả `s` NaN) giữ nguyên từng bit.
+#[inline]
+fn gate_mult(x: f64, s: f64) -> f64 {
+    if s <= 0.0 {
+        0.0
+    } else {
+        (x - s) / s
     }
 }
 
@@ -285,7 +296,7 @@ fn filter_padded_chunk(
                 sm[t] = b * sm[t] - a1 * sm[t + 1];
             }
             for t in 0..n_stft {
-                let mult = (row[t] - sm[t]) / sm[t];
+                let mult = gate_mult(row[t], sm[t]);
                 row[t] = 1.0 / (1.0 + (-(mult - 2.0) * 10.0).exp());
             }
         }
@@ -769,5 +780,76 @@ fn denoise_inplace(y: &mut [f32], gp: &GateParams, tab: &Tables) {
             }
         });
         wave = wave_end;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SR: i64 = 16_000;
+
+    /// Nhiễu trắng đều trong [-amp, amp] (xorshift64, không cần thêm crate).
+    fn white_noise(n: usize, amp: f32, seed: u64) -> Vec<f32> {
+        let mut s = seed.max(1);
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                let u = (s >> 11) as f64 / (1u64 << 53) as f64; // [0, 1)
+                ((2.0 * u - 1.0) as f32) * amp
+            })
+            .collect()
+    }
+
+    /// Toàn số 0, dài hơn 2 chunk (3 chunk: đường filter_padded_chunk song song bên trong): trước khi sửa 0/0 làm cả
+    /// bài thành NaN.
+    #[test]
+    fn all_zeros_stay_zero() {
+        let y = vec![0.0f32; 2 * CHUNK_SIZE as usize + 100_000];
+        let out = reduce_noise_core(&y, SR, 2.0, 0.85).unwrap();
+        assert_eq!(out.len(), y.len());
+        assert!(out.iter().all(|v| v.is_finite()), "có mẫu NaN / vô cực");
+        assert!(out.iter().all(|&v| v == 0.0), "có mẫu khác 0");
+    }
+
+    /// ~90 s số 0 kẹp giữa hai đoạn nhiễu trắng, 130 s = 4 chunk (đường filter_chunk_lean, mỗi luồng một chunk).
+    #[test]
+    fn long_digital_silence_between_noise_has_no_nan() {
+        let sr = SR as usize;
+        let mut y = white_noise(130 * sr, 0.05, 0x9E37_79B9_7F4A_7C15);
+        y[10 * sr..100 * sr].fill(0.0);
+        let n_chunks = (y.len() - 1) / CHUNK_SIZE as usize + 1;
+        assert!(n_chunks >= 4, "phải đi đường nhiều chunk");
+        let out = reduce_noise_core(&y, SR, 2.0, 0.85).unwrap();
+        assert_eq!(out.len(), y.len());
+        assert!(out.iter().all(|v| v.is_finite()), "có mẫu NaN / vô cực");
+        // Chunk nằm trọn trong đoạn số 0 (kể cả PADDING) ra đúng 0; đoạn nhiễu vẫn còn tiếng.
+        assert!(out[40 * sr..70 * sr].iter().all(|&v| v == 0.0));
+        assert!(out[..10 * sr].iter().any(|&v| v != 0.0));
+        assert!(out[100 * sr..].iter().any(|&v| v != 0.0));
+    }
+
+    /// Như trên nhưng 110 s = 3 chunk (đường filter_padded_chunk).
+    #[test]
+    fn digital_silence_few_chunks_has_no_nan() {
+        let sr = SR as usize;
+        let mut y = white_noise(110 * sr, 0.05, 12345);
+        y[10 * sr..100 * sr].fill(0.0);
+        let out = reduce_noise_core(&y, SR, 2.0, 0.85).unwrap();
+        assert!(out.iter().all(|v| v.is_finite()), "có mẫu NaN / vô cực");
+    }
+
+    /// Ngoài trường hợp s <= 0, hệ số giữ đúng công thức gốc từng bit.
+    #[test]
+    fn gate_mult_matches_original_formula() {
+        for &(x, s) in &[(0.3f64, 0.1f64), (0.0, 1e-300), (1.0, 2.5), (f64::NAN, 1.0), (1.0, f64::NAN)] {
+            let want = (x - s) / s;
+            let got = gate_mult(x, s);
+            assert!(got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()));
+        }
+        assert_eq!(gate_mult(0.0, 0.0), 0.0);
+        assert_eq!(gate_mult(0.0, -0.0), 0.0);
     }
 }

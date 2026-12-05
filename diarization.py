@@ -168,7 +168,7 @@ def _native_files() -> list[str]:
     return [os.path.join(NATIVE_DIARIZATION_DIR, NATIVE_ORT_DLL), NATIVE_SEG_MODEL, NATIVE_EMB_MODEL]
 
 
-def _native_message(e: Exception) -> tuple[str, bool]:
+def _native_message(e: BaseException) -> tuple[str, bool]:
     """(thong bao, co phai loi moi truong) tu loi cua guzz_native."""
     message = str(e)
     if message.startswith(NATIVE_ENV_ERROR_PREFIX):
@@ -311,9 +311,9 @@ def _run_native(cfg, wav: str, json_out: str, should_stop=None, on_progress=None
             should_stop=should_stop, on_progress=on_progress)
     except InterruptedError:
         raise Stopped() from None
-    except (Stopped, DiarizationError):
+    except (Stopped, DiarizationError, KeyboardInterrupt, SystemExit):
         raise
-    except Exception as e:
+    except BaseException as e:  # ca pyo3_runtime.PanicException (ke thua BaseException) khi Rust panic
         message, env_error = _native_message(e)
         raise DiarizationError(f"Nhan dien nguoi noi that bai: {message}", env_error=env_error) from None
     try:

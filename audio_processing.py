@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import logging
 import os
 import sys
 
@@ -30,6 +31,8 @@ from numpy.typing import NDArray
 
 import native
 from audio_io import read_audio, write_audio
+
+log = logging.getLogger(__name__)
 
 _MAX_AMPLITUDE = 32768.0        # bien do toi da cua mau 16-bit
 _FILTER_BLOCK = 1 << 20              # so mau moi khoi khi loc bandpass (~4MB float32)
@@ -67,7 +70,7 @@ def reduce_noise(
     """
     import noisereduce as nr  # import muon: nang, va chi can khi bat khu on
 
-    return np.asarray(
+    out = np.asarray(
         nr.reduce_noise(
             y=np.asarray(y, dtype=np.float64),
             sr=sr,
@@ -77,6 +80,11 @@ def reduce_noise(
         ),
         dtype=np.float64,
     )
+    # Doan so 0 tuyet doi dai (vd. tat mic) lam noisereduce chia 0/0 -> ca chunk thanh NaN.
+    if not np.isfinite(out).all():
+        log.warning("Khu on ra NaN/vo cuc (thuong do doan im lang so dai), thay bang 0")
+        out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+    return out
 
 
 def _sum_squares(y: np.ndarray) -> float:
