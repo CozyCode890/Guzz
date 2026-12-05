@@ -250,7 +250,7 @@ pub fn trim_silence_core(
     let whole_file = vec![vec![0i64, n as i64]];
     let samples: &[f32] = &y[..];
 
-    let res = (|| -> Result<Option<(Vec<f32>, Vec<Vec<i64>>)>, String> {
+    let res = (|| -> Result<Option<Vec<Vec<i64>>>, String> {
         let threshold = measure_dbfs(samples) - silence_thresh_offset;
         let ranges = find_speech_segments(samples, sr, min_silence_len, threshold)?;
         if ranges.is_empty() {
@@ -282,22 +282,21 @@ pub fn trim_silence_core(
         if merged.is_empty() || (merged.len() == 1 && merged[0][0] == 0 && merged[0][1] == n_i64) {
             return Ok(None);
         }
-
-        let total_kept: usize = merged.iter().map(|seg| (seg[1] - seg[0]) as usize).sum();
-        let mut out = Vec::with_capacity(total_kept);
-        for seg in &merged {
-            let a = seg[0] as usize;
-            let b = seg[1] as usize;
-            out.extend_from_slice(&samples[a..b]);
-        }
-        Ok(Some((out, merged)))
+        Ok(Some(merged))
     })()?;
 
-    match res {
-        None => Ok(whole_file),
-        Some((out_vec, merged)) => {
-            *y = out_vec;
-            Ok(merged)
-        }
+    let Some(merged) = res else {
+        return Ok(whole_file);
+    };
+    // Dồn tại chỗ, không cấp bản thứ hai cỡ cả bài: các khoảng giữ tăng dần, không chồng nhau, nên đích của copy_within
+    // luôn đứng trước (hoặc trùng) nguồn. Cắt đuôi rồi trả phần thừa cho bộ cấp phát.
+    let mut w = 0usize;
+    for seg in &merged {
+        let (a, b) = (seg[0] as usize, seg[1] as usize);
+        y.copy_within(a..b, w);
+        w += b - a;
     }
+    y.truncate(w);
+    y.shrink_to_fit();
+    Ok(merged)
 }

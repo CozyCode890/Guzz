@@ -874,7 +874,9 @@ fn decode_mp4_aac_parallel(
     };
 
     let hw = rayon::current_num_threads().max(1);
-    let n_chunks = (hw * 4).min(n_pkts / 64).max(1);
+    // 16 phần mỗi luồng (trước đây 4): phần nhỏ hơn thì đệm `local_mono` (tần số gốc) của các phần đang giải mã cùng lúc
+    // nhỏ hơn. Mỗi phần giải mã thêm gói mồi / halo nên kết quả không phụ thuộc số phần.
+    let n_chunks = (hw * 16).min(n_pkts / 64).max(1);
     let pkts_per_chunk = n_pkts.div_ceil(n_chunks);
     let halo_pkts = 2usize;
     let warm = 2usize;
@@ -1087,13 +1089,17 @@ pub fn decode_input_rust(
     let t_io = t0.elapsed();
     checkpoint(0.05)?;
 
-    let mss = match owned_bytes {
-        Some(ref b) => {
-            // Cursor over cloned slice? Wait: MediaSourceStream requires 'static Send+Sync Box<dyn MediaSource>.
-            // Share via Arc<[u8]> so we NEVER clone the 194 MB buffer!
-            let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(b.as_slice());
-            MediaSourceStream::new(Box::new(SharedBytesSource { data: arc, pos: 0 }), Default::default())
-        }
+    // MediaSourceStream cần nguồn 'static: bọc đúng `Vec` đã đọc trong Arc (không chép; `Arc::from(slice)` sẽ chép cả
+    // tệp thêm một lần). `shared_bytes` giữ tham chiếu cho đường nhanh MP4.
+    let shared_bytes: Option<std::sync::Arc<Vec<u8>>> = owned_bytes.map(std::sync::Arc::new);
+    let mss = match &shared_bytes {
+        Some(arc) => MediaSourceStream::new(
+            Box::new(SharedBytesSource {
+                data: arc.clone(),
+                pos: 0,
+            }),
+            Default::default(),
+        ),
         None => MediaSourceStream::new(Box::new(some!(stream_file)), Default::default()),
     };
 
@@ -1149,7 +1155,7 @@ pub fn decode_input_rust(
     );
 
     // Fast path for ISO BMFF (.m4a / .mp4) with AAC-LC when file bytes are in RAM
-    if let Some(ref raw_bytes) = owned_bytes {
+    if let Some(raw_bytes) = shared_bytes.as_deref().map(Vec::as_slice) {
         if codec_params.codec == CODEC_TYPE_AAC {
             if let Some(mp4_idx) = index_mp4_track_fast(raw_bytes, chosen_idx) {
                 let t_idx = t0.elapsed();
@@ -1221,6 +1227,11 @@ pub fn decode_input_rust(
     }
     let t_demux = t0.elapsed();
 
+    // Các gói đã chép dữ liệu nén ra riêng: thả bộ tách gói (giữ một Arc của tệp) và bản tệp trong RAM trước khi giải mã
+    // song song.
+    drop(format);
+    drop(shared_bytes);
+
     if packets.is_empty() {
         return Ok(None);
     }
@@ -1255,7 +1266,7 @@ pub fn decode_input_rust(
 }
 
 struct SharedBytesSource {
-    data: std::sync::Arc<[u8]>,
+    data: std::sync::Arc<Vec<u8>>,
     pos: usize,
 }
 

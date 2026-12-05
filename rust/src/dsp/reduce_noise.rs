@@ -169,9 +169,41 @@ struct GateParams {
     pt: usize,
 }
 
+/// Phần làm mượt theo thời gian + mặt nạ sigmoid của một hàng (một bin tần số), sau khi `row` đã là biên độ |X|.
+#[inline]
+fn gate_row(row: &mut [f64], sm: &mut [f64], b: f64) {
+    let n_stft = row.len();
+    let a1 = b - 1.0;
+    if n_stft > 0 {
+        sm[0] = row[0] * (1.0 - b) + b * row[0];
+        for t in 1..n_stft {
+            sm[t] = b * row[t] - a1 * sm[t - 1];
+        }
+        sm[n_stft - 1] = sm[n_stft - 1] * (1.0 - b) + b * sm[n_stft - 1];
+        for t in (0..n_stft - 1).rev() {
+            sm[t] = b * sm[t] - a1 * sm[t + 1];
+        }
+        for t in 0..n_stft {
+            let mult = (row[t] - sm[t]) / sm[t];
+            row[t] = 1.0 / (1.0 + (-(mult - 2.0) * 10.0).exp());
+        }
+    }
+}
+
 // Bản Android: nhận float32 và đổi sang f64 ngay lúc chép vào khung (giá trị như nhau), để không giữ cả bài dạng f64.
-fn filter_padded_chunk(y: &[f32], start_f: isize, end_f: isize, gp: &GateParams, tab: &Tables, parallel_inner: bool) -> Vec<f64> {
-    let n_frames = y.len() as isize;
+// Nguồn là `src` = y[src_off .. src_off + src.len()] của bài dài `n_total` (khử ồn tại chỗ chỉ giữ mẫu gốc của một đợt).
+#[allow(clippy::too_many_arguments)]
+fn filter_padded_chunk(
+    src: &[f32],
+    src_off: usize,
+    n_total: usize,
+    start_f: isize,
+    end_f: isize,
+    gp: &GateParams,
+    tab: &Tables,
+    parallel_inner: bool,
+) -> Vec<f64> {
+    let n_frames = n_total as isize;
     let i1 = start_f - PADDING;
     let i2 = end_f + PADDING;
     let i1b = i1.max(0);
@@ -183,7 +215,8 @@ fn filter_padded_chunk(y: &[f32], start_f: isize, end_f: isize, gp: &GateParams,
     if i2b > i1b {
         let dst_start = HALF_FFT + (i1b - i1) as usize;
         let copy_len = (i2b - i1b) as usize;
-        for (d, &v) in ext[dst_start..dst_start + copy_len].iter_mut().zip(&y[i1b as usize..i2b as usize]) {
+        let s0 = i1b as usize - src_off;
+        for (d, &v) in ext[dst_start..dst_start + copy_len].iter_mut().zip(&src[s0..s0 + copy_len]) {
             *d = v as f64;
         }
     }
@@ -413,9 +446,200 @@ fn filter_padded_chunk(y: &[f32], start_f: isize, end_f: isize, gp: &GateParams,
     out_ch[slice_start..slice_end].to_vec()
 }
 
-/// Khử ồn (bản lõi của `reduce_noise`, mono). Kết quả f64 của desktop đổi sang float32 như `np.ascontiguousarray(y,
-/// dtype=np.float32)` trong clean_audio.
-pub fn reduce_noise_core(y: &[f32], sr: i64, noise_sample_sec: f64, prop_decrease: f64) -> Result<Vec<f32>, String> {
+/// Như [filter_padded_chunk] đường tuần tự (`parallel_inner = false`): cùng phép tính, cùng thứ tự cộng nên giống từng
+/// bit, nhưng mỗi chunk đang chạy bớt ~50 MB đệm:
+/// - không giữ phổ `specs` (~21 MB): tính lại STFT của từng khung lúc tổng hợp (thêm một rFFT mỗi khung);
+/// - tích chập theo tần số dùng vòng (pf + 1) hàng mặt nạ gốc thay cho cả mảng `tmp` (~10 MB);
+/// - cộng OLA ngay sau iFFT từng khung (bỏ `time_frames`, ~21 MB), `norm` tính tại từng mẫu theo đúng thứ tự khung,
+///   ghi thẳng float32 vào `dst` (bỏ `out_ch` + `to_vec`).
+#[allow(clippy::too_many_arguments)]
+fn filter_chunk_lean(
+    src: &[f32],
+    src_off: usize,
+    n_total: usize,
+    start_f: isize,
+    end_f: isize,
+    gp: &GateParams,
+    tab: &Tables,
+    dst: &mut [f32],
+) {
+    let n_frames = n_total as isize;
+    let i1 = start_f - PADDING;
+    let i2 = end_f + PADDING;
+    let i1b = i1.max(0);
+    let i2b = i2.min(n_frames);
+    let l_len = (i2 - i1) as usize;
+
+    let ext_len = l_len + N_FFT;
+    let mut ext = vec![0.0f64; ext_len];
+    if i2b > i1b {
+        let dst_start = HALF_FFT + (i1b - i1) as usize;
+        let copy_len = (i2b - i1b) as usize;
+        let s0 = i1b as usize - src_off;
+        for (d, &v) in ext[dst_start..dst_start + copy_len].iter_mut().zip(&src[s0..s0 + copy_len]) {
+            *d = v as f64;
+        }
+    }
+
+    let n_stft = (ext_len - N_FFT) / HOP + 1;
+    let has_nonfinite_input = !ext.iter().all(|x| x.is_finite());
+
+    // STFT khung t, đúng như đường tuần tự của bản gốc (khung có NaN / vô cực -> cả phổ NaN).
+    let stft = |t: usize, win_buf: &mut [f64; N_FFT], out_spec: &mut [(f64, f64); N_BINS]| {
+        let off = t * HOP;
+        if has_nonfinite_input {
+            let mut frame_ok = true;
+            for k in 0..N_FFT {
+                let v = ext[off + k];
+                if !v.is_finite() {
+                    frame_ok = false;
+                }
+                win_buf[k] = v * tab.win_fwd[k];
+            }
+            if frame_ok {
+                rfft1024(win_buf, out_spec, tab);
+            } else {
+                out_spec.fill((f64::NAN, f64::NAN));
+            }
+        } else {
+            for k in 0..N_FFT {
+                win_buf[k] = ext[off + k] * tab.win_fwd[k];
+            }
+            rfft1024(win_buf, out_spec, tab);
+        }
+    };
+
+    let mut mask = vec![0.0f64; N_BINS * n_stft];
+    {
+        let mut win_buf = [0.0f64; N_FFT];
+        let mut sp = [(0.0f64, 0.0f64); N_BINS];
+        for t in 0..n_stft {
+            stft(t, &mut win_buf, &mut sp);
+            for f in 0..N_BINS {
+                let (re, im) = sp[f];
+                mask[f * n_stft + t] = re.hypot(im);
+            }
+        }
+    }
+    {
+        let mut sm = vec![0.0f64; n_stft];
+        for row in mask.chunks_mut(n_stft) {
+            gate_row(row, &mut sm, gp.b);
+        }
+    }
+
+    if gp.smooth_mask {
+        if !mask.iter().all(|v| v.is_finite()) {
+            mask.fill(f64::NAN);
+        } else {
+            let pf = gp.pf;
+            let pt = gp.pt;
+            let u = &gp.u_norm;
+            let v = &gp.v_norm;
+            let conv_time_row = |in_row: &[f64], out_row: &mut [f64]| {
+                for (t, out_val) in out_row.iter_mut().enumerate() {
+                    let k_min = pt.saturating_sub(t);
+                    let k_max = (2 * pt).min(n_stft - 1 + pt - t);
+                    let mut acc = 0.0f64;
+                    for k in k_min..=k_max {
+                        acc += v[k] * in_row[t + k - pt];
+                    }
+                    *out_val = acc;
+                }
+            };
+            // Hàng f của mặt nạ bị ghi đè ngay sau khi tính, nên các hàng gốc src_f <= f (còn cần cho hàng f + 1 ..
+            // f + pf) được giữ trong vòng `ring_rows`; hàng src_f > f vẫn là hàng gốc trong `mask`.
+            let ring_n = pf + 1;
+            let mut ring_rows = vec![0.0f64; ring_n * n_stft];
+            let mut trow = vec![0.0f64; n_stft];
+            for f in 0..N_BINS {
+                let slot = (f % ring_n) * n_stft;
+                ring_rows[slot..slot + n_stft].copy_from_slice(&mask[f * n_stft..(f + 1) * n_stft]);
+                trow.fill(0.0);
+                let k_min = pf.saturating_sub(f);
+                let k_max = (2 * pf).min(N_BINS - 1 + pf - f);
+                for k in k_min..=k_max {
+                    let src_f = f + k - pf;
+                    let uk = u[k];
+                    let src_row = if src_f <= f {
+                        let s = (src_f % ring_n) * n_stft;
+                        &ring_rows[s..s + n_stft]
+                    } else {
+                        &mask[src_f * n_stft..(src_f + 1) * n_stft]
+                    };
+                    for t in 0..n_stft {
+                        trow[t] += uk * src_row[t];
+                    }
+                }
+                conv_time_row(&trow, &mut mask[f * n_stft..(f + 1) * n_stft]);
+            }
+        }
+    }
+
+    let pd = gp.prop_decrease;
+    let one_minus_pd = 1.0 - pd;
+    let out_len = N_FFT + (n_stft - 1) * HOP;
+    let mut ola = vec![0.0f64; out_len];
+    {
+        let mut win_buf = [0.0f64; N_FFT];
+        let mut sp = [(0.0f64, 0.0f64); N_BINS];
+        let mut tf = [0.0f64; N_FFT];
+        for t in 0..n_stft {
+            stft(t, &mut win_buf, &mut sp);
+            let mut all_ok = true;
+            for f in 0..N_BINS {
+                let m = mask[f * n_stft + t] * pd + one_minus_pd;
+                if m.is_finite() && sp[f].0.is_finite() && sp[f].1.is_finite() {
+                    sp[f].0 *= m;
+                    sp[f].1 *= m;
+                } else {
+                    all_ok = false;
+                    sp[f] = (f64::NAN, f64::NAN);
+                }
+            }
+            if all_ok {
+                irfft1024(&sp, tab.win_sum, &mut tf, tab);
+            } else {
+                tf.fill(f64::NAN);
+            }
+            let s = t * HOP;
+            for k in 0..N_FFT {
+                ola[s + k] += tf[k] * tab.win_syn[k];
+            }
+        }
+    }
+    drop(mask);
+
+    // norm[i] của bản gốc: tổng win_sq của các khung phủ mẫu i, cộng theo thứ tự khung tăng dần từ 0.0.
+    let norm_at = |i: usize| -> f64 {
+        let t_hi = (i / HOP).min(n_stft - 1);
+        let t_lo = if i >= N_FFT { (i - N_FFT) / HOP + 1 } else { 0 };
+        let mut acc = 0.0f64;
+        for t in t_lo..=t_hi {
+            acc += tab.win_sq[i - t * HOP];
+        }
+        acc
+    };
+    let rec_len = out_len - N_FFT;
+    let copy_rec = rec_len.min(l_len);
+    let slice_start = (start_f - i1) as usize;
+    for (j, d) in dst.iter_mut().enumerate() {
+        let oc = slice_start + j;
+        *d = if oc < copy_rec {
+            let i = HALF_FFT + oc;
+            let mut val = ola[i];
+            let nrm = norm_at(i);
+            if nrm > 1e-10 {
+                val /= nrm;
+            }
+            val as f32
+        } else {
+            0.0
+        };
+    }
+}
+
+fn gate_params(sr: i64, noise_sample_sec: f64, prop_decrease: f64) -> Result<GateParams, String> {
     if sr == 0 {
         return Err("float division by zero".to_string());
     }
@@ -466,7 +690,7 @@ pub fn reduce_noise_core(y: &[f32], sr: i64, noise_sample_sec: f64, prop_decreas
     let denom = 2.0 * t_frames * t_frames;
     let b = ((1.0 + 4.0 * t_frames * t_frames).sqrt() - 1.0) / denom;
 
-    let gp = GateParams {
+    Ok(GateParams {
         b,
         prop_decrease,
         smooth_mask,
@@ -474,47 +698,76 @@ pub fn reduce_noise_core(y: &[f32], sr: i64, noise_sample_sec: f64, prop_decreas
         v_norm,
         pf,
         pt,
-    };
-    let tab = tables();
-
-    Ok(process_channel(y, &gp, tab))
+    })
 }
 
-fn process_channel(y: &[f32], gp: &GateParams, tab: &Tables) -> Vec<f32> {
-    let n_frames = y.len();
-    if n_frames == 0 {
-        return Vec::new();
-    }
-    if (n_frames as isize) <= CHUNK_SIZE {
-        return filter_padded_chunk(y, 0, n_frames as isize, gp, tab, true).into_iter().map(|v| v as f32).collect();
-    }
+/// Khử ồn (bản lõi của `reduce_noise`, mono), trả mảng mới. Kết quả f64 của desktop đổi sang float32 như
+/// `np.ascontiguousarray(y, dtype=np.float32)` trong clean_audio.
+pub fn reduce_noise_core(y: &[f32], sr: i64, noise_sample_sec: f64, prop_decrease: f64) -> Result<Vec<f32>, String> {
+    let gp = gate_params(sr, noise_sample_sec, prop_decrease)?;
+    let mut out = y.to_vec();
+    denoise_inplace(&mut out, &gp, tables());
+    Ok(out)
+}
 
-    let ich2 = ((n_frames - 1) as isize) / CHUNK_SIZE;
-    let num_chunks = (ich2 + 1) as usize;
-    let chunk_results: Vec<Vec<f32>> = (0..num_chunks)
-        .into_par_iter()
-        .map(|ci| {
-            let ich = ci as isize;
-            let end0 = if ich == ich2 {
-                (n_frames as isize) - ich * CHUNK_SIZE
+/// Khử ồn sửa thẳng [y] (bộ đệm `Vec` của JNI), không cấp bản ra thứ hai cỡ cả bài. Kết quả như [reduce_noise_core]
+/// từng bit.
+pub fn reduce_noise_inplace_core(y: &mut [f32], sr: i64, noise_sample_sec: f64, prop_decrease: f64) -> Result<(), String> {
+    let gp = gate_params(sr, noise_sample_sec, prop_decrease)?;
+    denoise_inplace(y, &gp, tables());
+    Ok(())
+}
+
+/// Lõi chung của hai hàm trên. Bài dài chạy theo "đợt" W chunk (W = số luồng rayon): chép mẫu gốc của đợt (thêm PADDING
+/// mỗi bên) vào `local`, giữ PADDING mẫu gốc cuối đợt (`carry`) cho đợt sau, rồi mới ghi đè y. Mỗi chunk vẫn chỉ đọc mẫu
+/// gốc trong [start - PADDING, end + PADDING) như khi ghi ra mảng riêng, nên kết quả không đổi; RAM thêm chỉ còn cỡ một
+/// đợt thay vì cả bài.
+fn denoise_inplace(y: &mut [f32], gp: &GateParams, tab: &Tables) {
+    let n = y.len();
+    if n == 0 {
+        return;
+    }
+    let cs = CHUNK_SIZE as usize;
+    let p = PADDING as usize;
+    if n <= cs {
+        let fc = filter_padded_chunk(y, 0, n, 0, n as isize, gp, tab, true);
+        for (o, &v) in y.iter_mut().zip(fc.iter()) {
+            *o = v as f32;
+        }
+        return;
+    }
+    let num_chunks = (n - 1) / cs + 1;
+    // Ít chunk thì song song cả bên trong từng chunk (đường filter_padded_chunk); nhiều chunk thì mỗi luồng một chunk,
+    // dùng bản ít đệm.
+    let parallel_inner = num_chunks < 4;
+    let wave_w = rayon::current_num_threads().max(1);
+    let mut carry: Vec<f32> = Vec::new();
+    let mut local: Vec<f32> = Vec::new();
+    let mut wave = 0usize;
+    while wave < num_chunks {
+        let wave_end = (wave + wave_w).min(num_chunks);
+        let a = wave * cs;
+        let b = (wave_end * cs).min(n);
+        let src_lo = a.saturating_sub(p);
+        let src_hi = (b + p).min(n);
+        local.clear();
+        local.extend_from_slice(&carry);
+        local.extend_from_slice(&y[a..src_hi]);
+        debug_assert_eq!(local.len(), src_hi - src_lo);
+        carry.clear();
+        carry.extend_from_slice(&local[b - p - src_lo..b - src_lo]);
+        let local = &local[..];
+        y[a..b].par_chunks_mut(cs).enumerate().for_each(|(k, dst)| {
+            let start = ((wave + k) * cs) as isize;
+            if parallel_inner {
+                let fc = filter_padded_chunk(local, src_lo, n, start, start + CHUNK_SIZE, gp, tab, true);
+                for (o, &v) in dst.iter_mut().zip(fc.iter()) {
+                    *o = v as f32;
+                }
             } else {
-                CHUNK_SIZE
-            };
-            let fc = filter_padded_chunk(
-                y,
-                ich * CHUNK_SIZE,
-                (ich + 1) * CHUNK_SIZE,
-                gp,
-                tab,
-                num_chunks < 4,
-            );
-            fc[..end0 as usize].iter().map(|&v| v as f32).collect::<Vec<f32>>()
-        })
-        .collect();
-
-    let mut out = Vec::with_capacity(n_frames);
-    for part in chunk_results {
-        out.extend_from_slice(&part);
+                filter_chunk_lean(local, src_lo, n, start, start + CHUNK_SIZE, gp, tab, dst);
+            }
+        });
+        wave = wave_end;
     }
-    out
 }

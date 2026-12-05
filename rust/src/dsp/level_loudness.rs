@@ -120,7 +120,7 @@ pub fn level_loudness_core(y: &mut [f32], sr: i64, window_sec: Option<f64>) -> R
 
     let samples: &[f32] = &*y;
 
-    let computed = (|| -> Option<Vec<f32>> {
+    let computed = (|| -> Option<Vec<f64>> {
         let mut energy = Vec::with_capacity(num_blocks);
         let block_f32 = block as f32;
         for k in 0..num_blocks {
@@ -196,34 +196,35 @@ pub fn level_loudness_core(y: &mut [f32], sr: i64, window_sec: Option<f64>) -> R
         for &gdb in &gain_db {
             gain.push((10.0f64.powf(gdb / 20.0) as f32) as f64);
         }
-
-        let half_b = (block as f64) * 0.5;
-        let inv_b = 1.0 / (block as f64);
-        let first_center = half_b;
-        let last_center = ((num_blocks - 1) * block) as f64 + half_b;
-
-        let mut out = samples.to_vec();
-        for (i, sample) in out.iter_mut().enumerate() {
-            let pos = i as f64;
-            let g_f64 = if pos <= first_center {
-                gain[0]
-            } else if pos >= last_center {
-                gain[num_blocks - 1]
-            } else {
-                let rel = (pos - half_b) * inv_b;
-                let k = (rel.floor() as usize).min(num_blocks - 2);
-                let x0 = (k * block) as f64 + half_b;
-                let slope = (gain[k + 1] - gain[k]) * inv_b;
-                gain[k] + slope * (pos - x0)
-            };
-            *sample *= g_f64 as f32;
-        }
-        Some(out)
+        Some(gain)
     })();
 
-    let Some(out_vec) = computed else {
+    let Some(gain) = computed else {
         return Ok(());
     };
-    y.copy_from_slice(&out_vec);
+
+    let half_b = (block as f64) * 0.5;
+    let inv_b = 1.0 / (block as f64);
+    let first_center = half_b;
+    let last_center = ((num_blocks - 1) * block) as f64 + half_b;
+    let gain_at = |i: usize| -> f64 {
+        let pos = i as f64;
+        if pos <= first_center {
+            gain[0]
+        } else if pos >= last_center {
+            gain[num_blocks - 1]
+        } else {
+            let rel = (pos - half_b) * inv_b;
+            let k = (rel.floor() as usize).min(num_blocks - 2);
+            let x0 = (k * block) as f64 + half_b;
+            let slope = (gain[k + 1] - gain[k]) * inv_b;
+            gain[k] + slope * (pos - x0)
+        }
+    };
+
+    // Nhân hệ số thẳng vào y (mỗi mẫu chỉ phụ thuộc chính nó), không chép cả bài ra mảng riêng rồi chép lại.
+    for (i, sample) in y.iter_mut().enumerate() {
+        *sample *= gain_at(i) as f32;
+    }
     Ok(())
 }

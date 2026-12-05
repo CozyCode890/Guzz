@@ -4,7 +4,9 @@ am thanh tong hop. Bo qua ca lop khi khong nap duoc guzz_native.
 """
 
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -95,6 +97,26 @@ class NativeParity(unittest.TestCase):
                              prop_decrease=0.85)
         self.assertEqual(b.dtype, np.float32)
         np.testing.assert_allclose(b, a.astype(np.float32), rtol=0, atol=ATOL_F64)
+
+    def test_reduce_noise_long(self):
+        """2.5 trieu mau (5 chunk 600k): duong nhieu chunk cua ban Rust (khu on tai cho theo dot, moi chunk mot luong,
+        ban it dem). Chay them ban Rust trong process con voi RAYON_NUM_THREADS=2 de co 3 dot, phu phan giu mau goc
+        cuoi dot cho dot sau. Ban Python goc mat ~5 s."""
+        y = np.tile(self.y, 4)[:2_500_000].copy()
+        a = self.py("reduce_noise")(y.copy(), SR, noise_sample_sec=2.0, prop_decrease=0.85)
+        expect = a.astype(np.float32)
+        b = self.rs(audio_processing, "reduce_noise")(y.copy(), SR, noise_sample_sec=2.0, prop_decrease=0.85)
+        np.testing.assert_allclose(b, expect, rtol=0, atol=ATOL_F64)
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        code = ("import sys, numpy as np; sys.path.insert(0, sys.argv[3]); import native; "
+                "np.save(sys.argv[2], native.load().reduce_noise(np.load(sys.argv[1]), 16000, 2.0, 0.85))")
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = os.path.join(tmp, "y.npy"), os.path.join(tmp, "out.npy")
+            np.save(src, y)
+            env = dict(os.environ, RAYON_NUM_THREADS="2")
+            subprocess.run([sys.executable, "-c", code, src, dst, root], env=env, check=True, timeout=120)
+            # So so dot khac nhau: ban Rust phai trung tung bit.
+            np.testing.assert_array_equal(np.load(dst), b)
 
     def test_level_loudness(self):
         a, b = self.run_both(audio_processing, "level_loudness", SR, window_sec=3.0)

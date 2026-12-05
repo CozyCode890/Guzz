@@ -2,7 +2,8 @@
 //!
 //! Runs `pyannote/segmentation-3.0` + `3dspeaker/campplus_zh_en_advanced` on DirectML / CUDA / CPU:
 //! - Dynamically loads `onnxruntime.dll` (and `DirectML.dll`) from `runtime/diarization`.
-//! - Caches loaded ONNX sessions across files in a queue so shaders/graphs compile only once.
+//! - Builds ONNX sessions per run and drops them right after the embedding step (no session kept between files: their
+//!   ORT memory would stay resident).
 //! - Batches 10s sliding windows (`[32, 1, 160000]`) for high-throughput GPU segmentation.
 //! - Extracts clean single-speaker audio per `(chunk, local_speaker)`, computes 80-dim Kaldi Fbank in parallel via Rayon,
 //!   and runs bucket-batched CAM++ inference (`[B, T_bucket, 80]`) on GPU or multi-session Rayon workers on CPU.
@@ -11,7 +12,6 @@
 use crate::diarization::clustering::{ClusterConfig, EMB_DIM, LinkageMethod, cluster_chunk_embeddings};
 use crate::diarization::fbank::{NUM_BINS, SAMPLE_RATE, compute_fbank_cmvn};
 use ort::environment::Environment;
-#[cfg(windows)]
 use ort::ep::{self, ExecutionProvider};
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
@@ -289,14 +289,9 @@ impl ActiveBackend {
     }
 }
 
-struct LoadedSessions {
-    key: (PathBuf, PathBuf, String, usize),
-    backend: ActiveBackend,
-    seg_sessions: Vec<Session>, // 1 session for CUDA, or N parallel CPU sessions (avoids DirectML slow BiLSTM!)
-    emb_sessions: Vec<Session>, // 1 session for GPU (DirectML/CUDA), or N parallel CPU sessions
-}
-
-static SESSION_CACHE: Mutex<Option<LoadedSessions>> = Mutex::new(None);
+/// Hai lần tách người nói chạy cùng lúc thì lần sau chờ lần trước (như khi còn giữ session chung). Khoá không bảo vệ dữ
+/// liệu nào nên lần chạy trước có panic (khoá "poisoned") thì lần sau vẫn chạy tiếp.
+static RUN_LOCK: Mutex<()> = Mutex::new(());
 
 fn build_single_session(
     env: &Environment,
@@ -333,6 +328,14 @@ fn build_single_session(
                 .with_intra_threads(intra_threads.max(1))
                 .unwrap_or_else(|e| e.recover());
             builder = builder.with_inter_threads(1).unwrap_or_else(|e| e.recover());
+            // Tắt arena CPU: bộ cấp phát BFC của ORT nới theo luỹ thừa 2 và không trả lại hệ điều hành, mỗi session giữ
+            // hàng trăm MB. Tắt memory pattern: ORT lưu kế hoạch bộ nhớ theo từng hình dạng đầu vào, mà CAM++ nhận độ
+            // dài khác nhau mỗi lần. Kết quả không đổi, chậm hơn ~5%.
+            ep::CPU::default()
+                .with_arena_allocator(false)
+                .register(&mut builder)
+                .map_err(|e| format!("Không tắt được arena CPU: {e}"))?;
+            builder = builder.with_memory_pattern(false).unwrap_or_else(|e| e.recover());
         }
     }
 
@@ -478,21 +481,10 @@ pub fn check_environment(params: &DiarizeParams) -> Result<EnvCheckInfo, Pipelin
         .run(ort::inputs![t])
         .map_err(|e| PipelineError::Env(format!("Model embedding kiểm tra thất bại: {e}")))?;
 
+    // Không giữ session lại cho lần tách người nói sau (mỗi lần chạy tự dựng rồi thả, xem run_diarization_pipeline).
+    drop(seg_sessions);
+    drop(emb_sessions);
     let gpu = detect_gpu_name();
-    // Cache warm sessions for subsequent diarization runs!
-    if let Ok(mut guard) = SESSION_CACHE.lock() {
-        *guard = Some(LoadedSessions {
-            key: (
-                params.seg_model.clone(),
-                params.emb_model.clone(),
-                params.device.clone(),
-                params.threads,
-            ),
-            backend,
-            seg_sessions,
-            emb_sessions,
-        });
-    }
 
     Ok(EnvCheckInfo {
         ok: true,
@@ -941,38 +933,17 @@ where
     let duration_sec = (samples.len() as f64) / (SAMPLE_RATE as f64);
     let env = get_ort_env(&params.runtime_dir)?;
 
-    let mut cache_guard = SESSION_CACHE
-        .lock()
-        .map_err(|_| PipelineError::Runtime("Session mutex poisoned".to_string()))?;
-
-    let want_key = (
-        params.seg_model.clone(),
-        params.emb_model.clone(),
-        params.device.clone(),
+    let _run_guard = RUN_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Session (và bộ nhớ ORT của chúng) chỉ sống trong lần chạy này: dựng ở đây, thả ngay sau bước embedding; lỗi, dừng
+    // (control_cb trả Err) hay panic giữa chừng thì cũng được thả khi hàm thoát / tháo ngăn xếp. Không giữ giữa các bài:
+    // bài sau dựng lại (vài trăm ms) thay vì giữ hàng trăm MB.
+    let (backend, mut seg_sessions, mut emb_sessions) = build_sessions(
+        env,
+        &params.seg_model,
+        &params.emb_model,
+        &params.device,
         params.threads,
-    );
-    let need_reload = match cache_guard.as_ref() {
-        Some(cached) => cached.key != want_key,
-        None => true,
-    };
-    if need_reload {
-        let (backend, seg_s, emb_s) = build_sessions(
-            env,
-            &params.seg_model,
-            &params.emb_model,
-            &params.device,
-            params.threads,
-        )?;
-        *cache_guard = Some(LoadedSessions {
-            key: want_key,
-            backend,
-            seg_sessions: seg_s,
-            emb_sessions: emb_s,
-        });
-    }
-
-    let loaded = cache_guard.as_mut().unwrap();
-    let backend = loaded.backend;
+    )?;
     let gpu_name = if backend != ActiveBackend::Cpu {
         detect_gpu_name()
     } else {
@@ -1004,10 +975,12 @@ where
 
     let mut seg_binary: Vec<[[u8; 3]; SEG_FRAMES]> = vec![[[0u8; 3]; SEG_FRAMES]; num_chunks];
 
-    if loaded.seg_sessions.len() > 1 {
-        // Multi-worker parallel AVX2 CPU segmentation: process super-steps of `n_workers * 8` chunks so progress & stop stay responsive!
-        let n_workers = loaded.seg_sessions.len();
-        let per_worker_batch = 8usize;
+    if seg_sessions.len() > 1 {
+        // Multi-worker parallel AVX2 CPU segmentation: process super-steps of `n_workers * 4` chunks so progress & stop stay responsive!
+        let n_workers = seg_sessions.len();
+        // 4 cửa sổ 10 s mỗi lần chạy của một session (trước đây 8): bộ nhớ tạm của ORT theo cỡ lô nhỏ đi, kết quả từng
+        // cửa sổ không đổi.
+        let per_worker_batch = 4usize;
         let super_step = n_workers * per_worker_batch;
         let mut c_base = 0usize;
 
@@ -1016,8 +989,7 @@ where
             let count = super_end - c_base;
             let worker_share = count.div_ceil(n_workers);
 
-            let sub_results: Result<Vec<(usize, Vec<[[u8; 3]; SEG_FRAMES]>)>, String> = loaded
-                .seg_sessions
+            let sub_results: Result<Vec<(usize, Vec<[[u8; 3]; SEG_FRAMES]>)>, String> = seg_sessions
                 .par_iter_mut()
                 .enumerate()
                 .map(|(wi, session)| {
@@ -1096,7 +1068,7 @@ where
             let input_tensor =
                 TensorRef::from_array_view(([cur_b, 1, WINDOW_SAMPLES], &batch_buf[..cur_b * WINDOW_SAMPLES]))
                     .map_err(|e| PipelineError::Runtime(e.to_string()))?;
-            let outputs = loaded.seg_sessions[0]
+            let outputs = seg_sessions[0]
                 .run(ort::inputs![input_tensor])
                 .map_err(|e| PipelineError::Runtime(format!("Lỗi chạy model segmentation: {e}")))?;
 
@@ -1231,12 +1203,11 @@ where
         let total_tasks = tasks.len();
 
         if !tasks.is_empty() {
-            if loaded.emb_sessions.len() > 1 {
+            if emb_sessions.len() > 1 {
                 // Multi-session parallel CPU execution (either pure CPU mode or hybrid GPU-seg + parallel CPU-emb)
-                let n_workers = loaded.emb_sessions.len();
+                let n_workers = emb_sessions.len();
                 let chunk_sz = tasks.len().div_ceil(n_workers);
-                let results: Result<Vec<Vec<(usize, [f32; EMB_DIM])>>, String> = loaded
-                    .emb_sessions
+                let results: Result<Vec<Vec<(usize, [f32; EMB_DIM])>>, String> = emb_sessions
                     .par_iter_mut()
                     .enumerate()
                     .map(|(wi, session)| {
@@ -1307,7 +1278,7 @@ where
                     let input_tensor =
                         TensorRef::from_array_view(([run_b, first_bucket, NUM_BINS], &batch_fbank_buf[..needed]))
                             .map_err(|e| PipelineError::Runtime(e.to_string()))?;
-                    let outputs = loaded.emb_sessions[0]
+                    let outputs = emb_sessions[0]
                         .run(ort::inputs![input_tensor])
                         .map_err(|e| PipelineError::Runtime(format!("Lỗi chạy model embedding: {e}")))?;
 
@@ -1330,6 +1301,10 @@ where
         control_cb("embeddings", win_end * 3, total_slots.max(1))?;
         win_start = win_end;
     }
+
+    // Hết việc cho ONNX: thả session trước bước gom cụm.
+    drop(seg_sessions);
+    drop(emb_sessions);
 
     // -------------------------------------------------------------------------
     // 4. Save Optional Feature Cache + Clustering + Exclusive Reconstruction

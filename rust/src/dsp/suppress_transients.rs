@@ -137,27 +137,45 @@ fn sosfilt_2sec_inplace(buf: &mut [f64], secs: &[SosSection; 2], x0: f64) {
     }
 }
 
-fn sosfiltfilt_low4(slice_f32: &[f32], secs: &[SosSection; 2]) -> Result<Vec<f64>, String> {
-    // n_sections = 2, neither b2 nor a2 is 0 => ntaps = 5, edge = 15
-    const EDGE: usize = 15;
-    let n = slice_f32.len();
+// n_sections = 2, neither b2 nor a2 is 0 => ntaps = 5, edge = 15
+const SOS_EDGE: usize = 15;
+
+fn padlen_err() -> String {
+    format!("The length of the input vector x must be greater than padlen, which is {SOS_EDGE}.")
+}
+
+/// sosfiltfilt (bậc 4, thông thấp) trên phần nối `parts[0] ++ parts[1] ++ parts[2]`, trả thẳng mảng mở rộng đã lọc (dài
+/// n + 2 × SOS_EDGE, không cắt ra bản chép): mẫu thứ k của phần nối nằm ở `ext[SOS_EDGE + k]`. Nhận nhiều phần để
+/// ghìm tại chỗ ghép được vùng của lát với mẫu gốc hai bên đã chép riêng.
+fn sosfiltfilt_low4(parts: [&[f32]; 3], secs: &[SosSection; 2]) -> Result<Vec<f64>, String> {
+    const EDGE: usize = SOS_EDGE;
+    let n: usize = parts.iter().map(|p| p.len()).sum();
     if n <= EDGE {
-        return Err(format!(
-            "The length of the input vector x must be greater than padlen, which is {EDGE}."
-        ));
+        return Err(padlen_err());
     }
+    let get = |mut idx: usize| -> f32 {
+        for p in parts {
+            if idx < p.len() {
+                return p[idx];
+            }
+            idx -= p.len();
+        }
+        unreachable!()
+    };
     let ext_len = n + 2 * EDGE;
     let mut ext = Vec::with_capacity(ext_len);
-    let left0 = slice_f32[0] as f64;
+    let left0 = get(0) as f64;
     for k in 0..EDGE {
-        ext.push(2.0 * left0 - (slice_f32[EDGE - k] as f64));
+        ext.push(2.0 * left0 - (get(EDGE - k) as f64));
     }
-    for &v in slice_f32 {
-        ext.push(v as f64);
+    for p in parts {
+        for &v in p {
+            ext.push(v as f64);
+        }
     }
-    let right0 = slice_f32[n - 1] as f64;
+    let right0 = get(n - 1) as f64;
     for k in 0..EDGE {
-        ext.push(2.0 * right0 - (slice_f32[n - 2 - k] as f64));
+        ext.push(2.0 * right0 - (get(n - 2 - k) as f64));
     }
 
     let x_first = ext[0];
@@ -168,14 +186,16 @@ fn sosfiltfilt_low4(slice_f32: &[f32], secs: &[SosSection; 2]) -> Result<Vec<f64
     sosfilt_2sec_inplace(&mut ext, secs, y_first);
     ext.reverse();
 
-    Ok(ext[EDGE..EDGE + n].to_vec())
+    Ok(ext)
 }
 
-fn low_band(y: &[f32], i: usize, j: usize, secs: &[SosSection; 2]) -> Result<Vec<f64>, String> {
+/// Dải thấp của y[i..j] (lọc trên y[i - PAD .. j + PAD]), không chép ra mảng riêng: trả `(ext, off)`, dải thấp của mẫu
+/// `i + k` là `ext[off + k]`.
+fn low_band(y: &[f32], i: usize, j: usize, secs: &[SosSection; 2]) -> Result<(Vec<f64>, usize), String> {
     let a = i.saturating_sub(TRANSIENT_PAD);
     let b = (j + TRANSIENT_PAD).min(y.len());
-    let filtered = sosfiltfilt_low4(&y[a..b], secs)?;
-    Ok(filtered[(i - a)..(j - a)].to_vec())
+    let ext = sosfiltfilt_low4([&y[a..b], &[], &[]], secs)?;
+    Ok((ext, SOS_EDGE + (i - a)))
 }
 
 fn moving_average(x: &[f64], window: usize) -> Vec<f64> {
@@ -474,165 +494,210 @@ pub fn suppress_transients_core(
     let secs = butter_low4_sos(wn);
     let step = (FILTER_BLOCK / block).max(1) * block;
 
-    let samples: &[f32] = &*y;
-
     let total_block_samples = num_blocks * block;
-    let num_pass1_slices = total_block_samples.div_ceil(step);
 
-    let pass_result = (|| -> Result<Option<(Vec<f32>, Vec<(f64, f64, f64, f64)>)>, String> {
-        let slice_powers: Result<Vec<(Vec<f64>, Vec<f64>)>, String> = (0..num_pass1_slices)
-            .into_par_iter()
-            .map(|si| {
-                let i = si * step;
-                let j = (i + step).min(total_block_samples);
-                let low_part = low_band(samples, i, j, &secs)?;
-                let nb_slice = (j - i) / block;
-                let mut pl = Vec::with_capacity(nb_slice);
-                let mut ph = Vec::with_capacity(nb_slice);
-                let inv_b = 1.0 / (block as f64);
-                for b_idx in 0..nb_slice {
-                    let off = b_idx * block;
-                    let mut sl = 0.0f64;
-                    let mut sh = 0.0f64;
-                    for k in 0..block {
-                        let lo = low_part[off + k];
-                        let hi = (samples[i + off + k] as f64) - lo;
-                        sl += lo * lo;
-                        sh += hi * hi;
-                    }
-                    pl.push(sl * inv_b);
-                    ph.push(sh * inv_b);
-                }
-                Ok((pl, ph))
-            })
-            .collect();
-
-        let slice_powers = slice_powers?;
-        let mut power_low = Vec::with_capacity(num_blocks);
-        let mut power_high = Vec::with_capacity(num_blocks);
-        for (pl, ph) in slice_powers {
-            power_low.extend_from_slice(&pl);
-            power_high.extend_from_slice(&ph);
-        }
-
-        let cut_low = clamp_levels(&power_low, num_cells, thresh);
-        let mut combined_power = Vec::with_capacity(num_blocks);
-        for k in 0..num_blocks {
-            combined_power.push(power_low[k] * 10.0f64.powf(-cut_low[k] / 10.0) + power_high[k]);
-        }
-        let cut_all = clamp_levels(&combined_power, num_cells, thresh);
-
-        let mut total = Vec::with_capacity(num_blocks);
-        let mut any_flagged = false;
-        for k in 0..num_blocks {
-            let t = cut_all[k] + cut_low[k];
-            if t > TRANSIENT_REPORT_DB {
-                any_flagged = true;
-            }
-            total.push(t);
-        }
-        if !any_flagged {
-            return Ok(None);
-        }
-
-        let mut regions: Vec<(f64, f64, f64, f64)> = Vec::new();
-        let mut k = 0usize;
-        while k < num_blocks {
-            if total[k] > TRANSIENT_REPORT_DB {
-                let a = k;
-                while k < num_blocks && total[k] > TRANSIENT_REPORT_DB {
-                    k += 1;
-                }
-                let b = k;
-                let mut max_v = f64::NEG_INFINITY;
-                for &v in &total[a..b] {
-                    if v > max_v {
-                        max_v = v;
-                    }
-                }
-                let mut plateau = Vec::new();
-                for idx in a..b {
-                    if total[idx] >= max_v - 1e-9 {
-                        plateau.push(idx - a);
-                    }
-                }
-                let peak = a + plateau[plateau.len() / 2];
-                regions.push((
-                    ((a * block) as f64) / sr_f,
-                    ((b * block) as f64) / sr_f,
-                    total[peak],
-                    (((peak as f64) + 0.5) * (block as f64)) / sr_f,
-                ));
-            } else {
-                k += 1;
-            }
-        }
-
-        let mut factor_low = Vec::with_capacity(num_blocks);
-        let mut factor_high = Vec::with_capacity(num_blocks);
-        for b_idx in 0..num_blocks {
-            factor_low.push(10.0f64.powf(-total[b_idx] / 20.0));
-            factor_high.push(10.0f64.powf(-cut_all[b_idx] / 20.0));
-        }
-
-        let first_c = 0.5 * (block as f64);
-        let last_c = (((num_blocks - 1) as f64) + 0.5) * (block as f64);
-        let inv_b = 1.0 / (block as f64);
-
-        let mut out = samples.to_vec();
-        let num_pass2_slices = n.div_ceil(step);
-        let patches: Result<Vec<Option<(usize, Vec<f32>)>>, String> = (0..num_pass2_slices)
-            .into_par_iter()
-            .map(|si| {
-                let i = si * step;
-                let j = (i + step).min(n);
-                let b_lo = (i / block).saturating_sub(1);
-                let b_hi = (j / block + 2).min(num_blocks);
-                let mut max_tot = 0.0f64;
-                for &tv in &total[b_lo..b_hi] {
-                    if tv > max_tot {
-                        max_tot = tv;
-                    }
-                }
-                if !(max_tot > 0.0) {
-                    return Ok(None);
-                }
-                let low_part = low_band(samples, i, j, &secs)?;
-                let mut patch = Vec::with_capacity(j - i);
-                for pos_idx in i..j {
-                    let pos = pos_idx as f64;
-                    let (g_lo, g_hi) = if pos <= first_c {
-                        (factor_low[0], factor_high[0])
-                    } else if pos >= last_c {
-                        (factor_low[num_blocks - 1], factor_high[num_blocks - 1])
-                    } else {
-                        let rel = (pos - first_c) * inv_b;
-                        let bi = (rel.floor() as usize).min(num_blocks - 2);
-                        let x0 = ((bi as f64) + 0.5) * (block as f64);
-                        let frac = (pos - x0) * inv_b;
-                        (
-                            factor_low[bi] + (factor_low[bi + 1] - factor_low[bi]) * frac,
-                            factor_high[bi] + (factor_high[bi + 1] - factor_high[bi]) * frac,
-                        )
-                    };
-                    let val = g_hi * (samples[pos_idx] as f64) + (g_lo - g_hi) * low_part[pos_idx - i];
-                    patch.push(val as f32);
-                }
-                Ok(Some((i, patch)))
-            })
-            .collect();
-
-        for item in patches?.into_iter().flatten() {
-            let (i, patch) = item;
-            out[i..i + patch.len()].copy_from_slice(&patch);
-        }
-
-        Ok(Some((out, regions)))
-    })()?;
-
-    let Some((out_vec, regions)) = pass_result else {
+    // Lượt 1 + hệ số ghìm (chỉ đọc y).
+    let Some(g) = analyze(&*y, block, num_blocks, num_cells, total_block_samples, thresh, step, &secs, sr_f)? else {
         return Ok(Vec::new());
     };
-    y.copy_from_slice(&out_vec);
-    Ok(regions)
+
+    let first_c = 0.5 * (block as f64);
+    let last_c = (((num_blocks - 1) as f64) + 0.5) * (block as f64);
+    let inv_b = 1.0 / (block as f64);
+    let factor_low = &g.factor_low;
+    let factor_high = &g.factor_high;
+    let total = &g.total;
+    let gains_at = |pos_idx: usize| -> (f64, f64) {
+        let pos = pos_idx as f64;
+        if pos <= first_c {
+            (factor_low[0], factor_high[0])
+        } else if pos >= last_c {
+            (factor_low[num_blocks - 1], factor_high[num_blocks - 1])
+        } else {
+            let rel = (pos - first_c) * inv_b;
+            let bi = (rel.floor() as usize).min(num_blocks - 2);
+            let x0 = ((bi as f64) + 0.5) * (block as f64);
+            let frac = (pos - x0) * inv_b;
+            (
+                factor_low[bi] + (factor_low[bi + 1] - factor_low[bi]) * frac,
+                factor_high[bi] + (factor_high[bi + 1] - factor_high[bi]) * frac,
+            )
+        }
+    };
+    let slice_needed = |i: usize, j: usize| -> bool {
+        let b_lo = (i / block).saturating_sub(1);
+        let b_hi = (j / block + 2).min(num_blocks);
+        let mut max_tot = 0.0f64;
+        for &tv in &total[b_lo..b_hi] {
+            if tv > max_tot {
+                max_tot = tv;
+            }
+        }
+        max_tot > 0.0
+    };
+    let num_pass2_slices = n.div_ceil(step);
+
+    // Lượt 2 ghi thẳng vào y (không chép cả bài ra `out` rồi chép lại, không giữ Vec các đoạn đã sửa). Mỗi lát chỉ ghi
+    // vùng của mình; TRANSIENT_PAD mẫu gốc hai bên (thuộc lát kề, có thể bị ghi trước) được chép riêng từ trước, nên bộ
+    // lọc vẫn thấy đúng mẫu gốc như khi đọc từ một bản sao.
+    let halos: Vec<(Vec<f32>, Vec<f32>)> = (0..num_pass2_slices)
+        .map(|si| {
+            let i = si * step;
+            let j = (i + step).min(n);
+            let a = i.saturating_sub(TRANSIENT_PAD);
+            let b = (j + TRANSIENT_PAD).min(n);
+            (y[a..i].to_vec(), y[j..b].to_vec())
+        })
+        .collect();
+    // Lỗi duy nhất của bộ lọc (lát quá ngắn) báo trước khi ghi mẫu nào, để y không bị sửa dở.
+    for (si, (left, right)) in halos.iter().enumerate() {
+        let i = si * step;
+        let j = (i + step).min(n);
+        if slice_needed(i, j) && left.len() + (j - i) + right.len() <= SOS_EDGE {
+            return Err(padlen_err());
+        }
+    }
+    y.par_chunks_mut(step).enumerate().try_for_each(|(si, own)| -> Result<(), String> {
+        let i = si * step;
+        let j = i + own.len();
+        if !slice_needed(i, j) {
+            return Ok(());
+        }
+        let (left, right) = &halos[si];
+        let ext = sosfiltfilt_low4([left, own, right], &secs)?;
+        let off = SOS_EDGE + left.len();
+        for (k, s) in own.iter_mut().enumerate() {
+            let (g_lo, g_hi) = gains_at(i + k);
+            let val = g_hi * (*s as f64) + (g_lo - g_hi) * ext[off + k];
+            *s = val as f32;
+        }
+        Ok(())
+    })?;
+    Ok(g.regions)
+}
+
+/// Hệ số ghìm theo khối (kết quả lượt 1).
+struct Gains {
+    total: Vec<f64>,
+    factor_low: Vec<f64>,
+    factor_high: Vec<f64>,
+    regions: Vec<(f64, f64, f64, f64)>,
+}
+
+/// Lượt 1 của [suppress_transients_core]: công suất dải thấp / cao theo khối, mức ghìm, vùng ghìm, hệ số. `None` = không
+/// khối nào vượt TRANSIENT_REPORT_DB (để nguyên âm thanh).
+#[allow(clippy::too_many_arguments)]
+fn analyze(
+    samples: &[f32],
+    block: usize,
+    num_blocks: usize,
+    num_cells: usize,
+    total_block_samples: usize,
+    thresh: f64,
+    step: usize,
+    secs: &[SosSection; 2],
+    sr_f: f64,
+) -> Result<Option<Gains>, String> {
+    let num_pass1_slices = total_block_samples.div_ceil(step);
+    let slice_powers: Result<Vec<(Vec<f64>, Vec<f64>)>, String> = (0..num_pass1_slices)
+        .into_par_iter()
+        .map(|si| {
+            let i = si * step;
+            let j = (i + step).min(total_block_samples);
+            let nb_slice = (j - i) / block;
+            let mut pl = Vec::with_capacity(nb_slice);
+            let mut ph = Vec::with_capacity(nb_slice);
+            let inv_b = 1.0 / (block as f64);
+            let (low_vec, low_off) = low_band(samples, i, j, secs)?;
+            let low_part = &low_vec[low_off..];
+            for b_idx in 0..nb_slice {
+                let off = b_idx * block;
+                let mut sl = 0.0f64;
+                let mut sh = 0.0f64;
+                for k in 0..block {
+                    let lo = low_part[off + k];
+                    let hi = (samples[i + off + k] as f64) - lo;
+                    sl += lo * lo;
+                    sh += hi * hi;
+                }
+                pl.push(sl * inv_b);
+                ph.push(sh * inv_b);
+            }
+            Ok((pl, ph))
+        })
+        .collect();
+
+    let slice_powers = slice_powers?;
+    let mut power_low = Vec::with_capacity(num_blocks);
+    let mut power_high = Vec::with_capacity(num_blocks);
+    for (pl, ph) in slice_powers {
+        power_low.extend_from_slice(&pl);
+        power_high.extend_from_slice(&ph);
+    }
+
+    let cut_low = clamp_levels(&power_low, num_cells, thresh);
+    let mut combined_power = Vec::with_capacity(num_blocks);
+    for k in 0..num_blocks {
+        combined_power.push(power_low[k] * 10.0f64.powf(-cut_low[k] / 10.0) + power_high[k]);
+    }
+    let cut_all = clamp_levels(&combined_power, num_cells, thresh);
+
+    let mut total = Vec::with_capacity(num_blocks);
+    let mut any_flagged = false;
+    for k in 0..num_blocks {
+        let t = cut_all[k] + cut_low[k];
+        if t > TRANSIENT_REPORT_DB {
+            any_flagged = true;
+        }
+        total.push(t);
+    }
+    if !any_flagged {
+        return Ok(None);
+    }
+
+    let mut regions: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let mut k = 0usize;
+    while k < num_blocks {
+        if total[k] > TRANSIENT_REPORT_DB {
+            let a = k;
+            while k < num_blocks && total[k] > TRANSIENT_REPORT_DB {
+                k += 1;
+            }
+            let b = k;
+            let mut max_v = f64::NEG_INFINITY;
+            for &v in &total[a..b] {
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+            let mut plateau = Vec::new();
+            for idx in a..b {
+                if total[idx] >= max_v - 1e-9 {
+                    plateau.push(idx - a);
+                }
+            }
+            let peak = a + plateau[plateau.len() / 2];
+            regions.push((
+                ((a * block) as f64) / sr_f,
+                ((b * block) as f64) / sr_f,
+                total[peak],
+                (((peak as f64) + 0.5) * (block as f64)) / sr_f,
+            ));
+        } else {
+            k += 1;
+        }
+    }
+
+    let mut factor_low = Vec::with_capacity(num_blocks);
+    let mut factor_high = Vec::with_capacity(num_blocks);
+    for b_idx in 0..num_blocks {
+        factor_low.push(10.0f64.powf(-total[b_idx] / 20.0));
+        factor_high.push(10.0f64.powf(-cut_all[b_idx] / 20.0));
+    }
+    Ok(Some(Gains {
+        total,
+        factor_low,
+        factor_high,
+        regions,
+    }))
 }
